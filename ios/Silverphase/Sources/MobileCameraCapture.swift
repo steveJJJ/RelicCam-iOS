@@ -443,15 +443,19 @@ final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                     continuation.resume(returning: false)
                     return
                 }
-                device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                let duration = durationNs.map {
-                    CMTime(value: $0, timescale: 1_000_000_000, flags: [], epoch: 0)
-                } ?? device.exposureDuration
-                let isoValue = iso.map(Float.init) ?? device.iso
-                device.setExposureModeCustom(duration: duration, iso: isoValue,
-                                             completionHandler: nil)
-                continuation.resume(returning: true)
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    let duration = durationNs.map {
+                        CMTime(value: $0, timescale: 1_000_000_000, flags: [], epoch: 0)
+                    } ?? device.exposureDuration
+                    let isoValue = iso.map(Float.init) ?? device.iso
+                    device.setExposureModeCustom(duration: duration, iso: isoValue,
+                                                 completionHandler: nil)
+                    continuation.resume(returning: true)
+                } catch {
+                    continuation.resume(returning: false)
+                }
             }
         }
     }
@@ -464,12 +468,16 @@ final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                     continuation.resume()
                     return
                 }
-                device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                if device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    device.setExposureTargetBias(0, completionHandler: nil)
+                } catch {
+                    // 锁失败时保持现状，不阻塞调用方。
                 }
-                device.setExposureTargetBias(0, completionHandler: nil)
                 continuation.resume()
             }
         }
