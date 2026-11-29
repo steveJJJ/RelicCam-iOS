@@ -101,6 +101,8 @@ struct RelicCameraView: View {
     @State private var proMode = false
     @State private var shutterIdx = RelicProSpec.defaultShutter
     @State private var isoIdx = RelicProSpec.defaultISO
+    /// 铭牌本次手势是否已走过 ISO 档（安卓 brandIsoStepped）：一档一锁，防连续跳档。
+    @State private var brandIsoStepped = false
 
     private let lens: MobileCameraLens = .wide
     private let maxShots = 36
@@ -238,22 +240,32 @@ struct RelicCameraView: View {
                     }
                     .allowsHitTesting(true)
 
-                    // CONTAX T3 铭牌：绝对定位到取景亮框下沿与底栏之间的机身带（安卓：铭牌完全移出预览窗）
-                    // CONTAX 铭牌：单击进出 Pro；竖屏左右滑调 ISO（安卓 onBrandTouch）。
+                    // CONTAX T3 铭牌：单击进出 Pro；竖屏左右滑调 ISO（安卓 onBrandTouch）。
+                    // C23：复刻安卓 ACTION_MOVE 的「累积位移 + 走一档即锁」——
+                    // 旧版在 onEnded 一次性判 72pt，抬手若回落或斜滑就整段失效。
                     RelicT3Logo(width: ui.logoW)
                         .opacity(0.92)
                         .position(x: w / 2, y: logoCenterY)
                         .contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard proMode, !brandIsoStepped else { return }
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                // 安卓：18dp 进拖拽态（方向 1.2:1），累积到 72dp 走一档即锁。
+                                guard abs(dx) >= 18 * ui.s, abs(dx) > abs(dy) * 1.2 else { return }
+                                guard abs(dx) >= RelicProSpec.stepPoints(ui) else { return }
+                                brandIsoStepped = true
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                stepIso(dx > 0 ? 1 : -1)
+                            }
                             .onEnded { value in
                                 let dx = value.translation.width
                                 let dy = value.translation.height
-                                if proMode, abs(dx) >= RelicProSpec.stepPoints(ui),
-                                   abs(dx) > abs(dy) * 1.2 {
-                                    stepIso(dx > 0 ? 1 : -1)
-                                } else if abs(dx) < 12, abs(dy) < 12 {
-                                    togglePro()
-                                }
+                                let stepped = brandIsoStepped
+                                brandIsoStepped = false
+                                // 没走过档、位移也很小 → 当作点击进出 Pro（安卓 ACTION_UP）。
+                                if !stepped, abs(dx) < 14, abs(dy) < 14 { togglePro() }
                             })
 
                     VStack {

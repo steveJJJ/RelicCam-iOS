@@ -132,6 +132,18 @@ struct ProExposureStatus {
     }
 }
 
+/// 一次性门闩：completion 与超时兜底竞速时，保证 continuation 只 resume 一次。
+private final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+    func take() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if used { return false }
+        used = true
+        return true
+    }
+}
+
 // Session and output operations are serialized on queue. The main actor uses
 // the session only to connect its preview layer and observe notifications.
 final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -478,14 +490,25 @@ final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                         return r
                     } ?? device.exposureDuration
                     let isoValue = iso.map(Float.init) ?? device.iso
-                    device.setExposureModeCustom(duration: duration, iso: isoValue,
-                                                 completionHandler: nil)
-                    // 回读设备真实状态：custom 是否落地、时长/感光度是否被钳制。
-                    let actual = device.exposureMode == .custom ? "custom" : "\(device.exposureMode)"
-                    continuation.resume(returning: ProExposureStatus(
-                        applied: true, mode: actual,
-                        durationMs: CMTimeGetSeconds(device.exposureDuration) * 1000,
-                        iso: device.iso))
+                    // C23：setExposureModeCustom 是异步生效的 —— 调用返回后立刻读
+                    // exposureMode 拿到的还是旧的连续 AE，会误报「曝光未生效」。
+                    // 必须在 completionHandler 里回读，才是设备真正落地的值。
+                    // 一次性 resume（completion 与超时兜底只会命中一个）。
+                    let once = OnceFlag()
+                    let snapshot: () -> ProExposureStatus = {
+                        ProExposureStatus(
+                            applied: true,
+                            mode: device.exposureMode == .custom ? "custom" : "\(device.exposureMode)",
+                            durationMs: CMTimeGetSeconds(device.exposureDuration) * 1000,
+                            iso: device.iso)
+                    }
+                    device.setExposureModeCustom(duration: duration, iso: isoValue) {
+                        if once.take() { continuation.resume(returning: snapshot()) }
+                    }
+                    // 某些设备/中断下 completion 可能迟到，1.2s 后兜底回读。
+                    self.queue.asyncAfter(deadline: .now() + 1.2) {
+                        if once.take() { continuation.resume(returning: snapshot()) }
+                    }
                 } catch {
                     continuation.resume(returning: ProExposureStatus(
                         applied: false, mode: "lock-fail", durationMs: 0, iso: 0))
