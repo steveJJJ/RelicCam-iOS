@@ -172,34 +172,41 @@ struct RelicCameraView: View {
                 }
 
                 // ---- ②b Pro 手势带（对齐安卓：快门刻度推拉 + 横屏 ISO 竖缝）----
-                // 透明层只在 Pro 下挂上，退出 Pro 立刻不拦截触摸。
+                // C21 修复：原 Color.clear 在部分 iOS 版本不参与 hit test，且被机身
+                // 控制层的 Spacer 抢走触摸，表现为「快门推了没反应」。改用极淡
+                // Rectangle（有实际绘制内容）+ zIndex 抬到最上层，保证手势命中。
+                // 只在 Pro 下挂上，退出 Pro 立刻不拦截触摸。
                 if proMode {
                     let scaleX = content.maxX - content.width * 0.075
-                    Color.clear
+                    Rectangle()
+                        .fill(Color.white.opacity(0.001))
                         .frame(width: 42, height: content.height * 0.46)
                         .position(x: scaleX - 21,
                                   y: content.minY + content.height * 0.48)
                         .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 16 * ui.s)
+                        .gesture(DragGesture(minimumDistance: 12 * ui.s)
                             .onEnded { value in
                                 let dy = value.translation.height
                                 if dy <= -RelicProSpec.stepPoints(ui) { stepShutter(-1) }
                                 else if dy >= RelicProSpec.stepPoints(ui) { stepShutter(1) }
                             })
+                        .zIndex(20)
 
                     if !portrait {
                         // 横屏：取景窗右缘 ↔ 快门键之间的竖缝，上滑 = ISO 变大。
                         let zoneX = content.maxX + 6 * ui.s + 21 * ui.s
-                        Color.clear
+                        Rectangle()
+                            .fill(Color.white.opacity(0.001))
                             .frame(width: 42 * ui.s, height: h)
                             .position(x: zoneX, y: h / 2)
                             .contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 16 * ui.s)
+                            .gesture(DragGesture(minimumDistance: 12 * ui.s)
                                 .onEnded { value in
                                     let dy = value.translation.height
                                     if dy <= -RelicProSpec.stepPoints(ui) { stepIso(1) }
                                     else if dy >= RelicProSpec.stepPoints(ui) { stepIso(-1) }
                                 })
+                            .zIndex(20)
                     }
                 }
 
@@ -369,7 +376,8 @@ struct RelicCameraView: View {
         guard next != shutterIdx else { return }
         shutterIdx = next
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        backlightUntil = Date().addingTimeInterval(4.0)
+        // 1 秒档位回显：真机验证时可直接确认手势命中与档位变化。
+        setNotice("快门 1/\(RelicProSpec.shutterLabels[next])", duration: 1.0)
         Task { await applyProSettings() }
     }
 
@@ -379,7 +387,7 @@ struct RelicCameraView: View {
         guard next != isoIdx else { return }
         isoIdx = next
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        backlightUntil = Date().addingTimeInterval(4.0)
+        setNotice("ISO \(RelicProSpec.isoLabels[next])", duration: 1.0)
         Task { await applyProSettings() }
     }
 
@@ -400,9 +408,12 @@ struct RelicCameraView: View {
     private func applyProSettings() async {
         guard configuration?.device != nil else { return }
         if proMode {
+            // C21：A 档不能把当前测光 ISO 锁死（iOS 没有「手动快门 + 自动 ISO」），
+            // 按文档口径回落到胶卷 DX 标称感光度；手动档则用用户选的值。
+            let iso = RelicProSpec.isoValues[isoIdx] ?? loadedStock?.nominalSpeed
             let ok = await camera.applyManualExposure(
                 durationNs: RelicProSpec.shutterNs[shutterIdx],
-                iso: RelicProSpec.isoValues[isoIdx])
+                iso: iso)
             if !ok { setNotice("设备不支持手动快门") }
         } else {
             await camera.resetManualExposure()
@@ -414,10 +425,10 @@ struct RelicCameraView: View {
         backlightUntil = Date().addingTimeInterval(4.0)
     }
 
-    private func setNotice(_ text: String) {
+    private func setNotice(_ text: String, duration: TimeInterval = 3.2) {
         notice = text
-        noticeUntil = Date().addingTimeInterval(3.2)
-        backlightUntil = Date().addingTimeInterval(3.2)
+        noticeUntil = Date().addingTimeInterval(duration)
+        backlightUntil = Date().addingTimeInterval(duration)
     }
 
     // MARK: - 拍照：存未冲洗底片，绝不显影
@@ -937,12 +948,16 @@ private struct RelicLcdPanel: View {
                     // 底行：ISO / EV / 模式 + 电池
                     let smH = ch * 0.15, smW = smH * 0.56
                     let y3 = h - padY - smH - ch * 0.03
-                    // 先算好每个字符的 x，避免在 ViewBuilder 的 ForEach 里捕获可变局部量
-                    let isoChars = Array(isoLabel.prefix(3))
-                    let isoXs = isoChars.indices.map { left + 26 + CGFloat($0) * (smW + smH * 0.14) }
+                    // C21：对齐安卓 T3LcdView 的 ISO 位数自适应（takeLast(4) + 最少三格）。
+                    // 旧实现 prefix(3) 把 1600 读成 160、3200 读成 320 —— 档位数值完全错。
+                    // 安卓源码注释明确钉过这个坑，这里同步修正。
+                    let isoDigits = Array(isoLabel.suffix(4))
+                    let isoSlots = max(3, isoDigits.count)
+                    let isoPadded = Array(repeating: Character(" "), count: isoSlots - isoDigits.count) + isoDigits
+                    let isoXs = isoPadded.indices.map { left + 26 + CGFloat($0) * (smW + smH * 0.14) }
                     Text("ISO").font(.system(size: smH, design: .monospaced)).foregroundColor(onColor)
                         .position(x: left + 12, y: y3 + smH / 2)
-                    ForEach(Array(zip(isoChars, isoXs).enumerated()), id: \.offset) { _, pair in
+                    ForEach(Array(zip(isoPadded, isoXs).enumerated()), id: \.offset) { _, pair in
                         RelicSevenSeg(ch: pair.0, w: smW, h: smH, on: onColor, ghost: ghost)
                             .position(x: pair.1 + smW / 2, y: y3 + smH / 2)
                     }
