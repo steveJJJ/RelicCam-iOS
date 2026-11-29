@@ -428,6 +428,53 @@ final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         activeLens = lens
     }
 
+    // MARK: - Relic Cam Pro 手动曝光（C20）
+    //
+    // 安卓 MainActivity.applyProSettings() 把快门/ISO 压到 Camera2 请求；iOS 侧
+    // 用 AVCaptureDevice 的 custom exposure 等价实现。必须在 camera queue 上
+    // 改设备，与 start()/focus() 串行，否则会和 applyControls() 的 AE 复位打架。
+    // 设备不支持 .custom（或当前格式不支持该快门）时返回 false，由 UI 提示，
+    // 不静默假装拧动有效。
+    func applyManualExposure(durationNs: Int64?, iso: Int?) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let device = self.input?.device,
+                      device.isExposureModeSupported(.custom) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let duration = durationNs.map {
+                    CMTime(value: $0, timescale: 1_000_000_000, flags: [], epoch: 0)
+                } ?? device.exposureDuration
+                let isoValue = iso.map(Float.init) ?? device.iso
+                device.setExposureModeCustom(duration: duration, iso: isoValue,
+                                             completionHandler: nil)
+                continuation.resume(returning: true)
+            }
+        }
+    }
+
+    /// 退出 Pro：整体交回连续 AE，EV 偏移归零。避免留在 custom 档导致画面锁死。
+    func resetManualExposure() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let device = self.input?.device else {
+                    continuation.resume()
+                    return
+                }
+                device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.setExposureTargetBias(0, completionHandler: nil)
+                continuation.resume()
+            }
+        }
+    }
+
     private func zoomFor35mm(on device: AVCaptureDevice) -> CGFloat? {
         guard #available(iOS 26, *) else { return nil }
         let focalLength = device.nominalFocalLengthIn35mmFilm

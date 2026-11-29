@@ -22,8 +22,8 @@ struct RelicCameraRoot: View {
             RelicCameraView(
                 loadedStock: loadedStock,
                 shotsRemaining: shotsRemaining,
-                shoot: { data, format in
-                    await storeUnprocessedFrame(data, format: format)
+                shoot: { data, format, realISO in
+                    await storeUnprocessedFrame(data, format: format, realISO: realISO)
                 },
                 openFilmPicker: { showingFilmPicker = true },
                 openDarkroom: { showingDarkroom = true }
@@ -118,14 +118,16 @@ struct RelicCameraRoot: View {
     }
 
     /// 快门：把原片写到未冲洗底片文件，记一帧，返回是否成功。
-    private func storeUnprocessedFrame(_ data: Data, format: MobileCaptureFormat) async -> Bool {
+    private func storeUnprocessedFrame(_ data: Data, format: MobileCaptureFormat,
+                                       realISO: Int?) async -> Bool {
         guard let roll = activeRoll else { return false }
         let ext = format.fileExtension
         let name = "frame-\(roll.rollId)-\(roll.frames.count).\(ext)"
         let url = await RelicPaths.undevelopedDirectory().appendingPathComponent(name)
         do {
             try data.write(to: url, options: .atomic)
-            let iso = loadedStock?.nominalSpeed
+            // Pro 手动 ISO 优先，A 档/非 Pro 沿用胶卷 DX 标称值。
+            let iso = realISO ?? loadedStock?.nominalSpeed
             let ok = await store.appendFrame(to: roll.rollId, handle: name, iso: iso, shot: "")
             if ok {
                 let updated = await store.activeRoll()
