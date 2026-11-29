@@ -502,7 +502,9 @@ final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                             durationMs: CMTimeGetSeconds(device.exposureDuration) * 1000,
                             iso: device.iso)
                     }
-                    device.setExposureModeCustom(duration: duration, iso: isoValue) {
+                    // iOS 27 SDK 的 completionHandler 带 1 个参数（success），
+                    // 显式忽略以兼容新旧SDK；落地状态统一以回读为准。
+                    device.setExposureModeCustom(duration: duration, iso: isoValue) { _ in
                         if once.take() { continuation.resume(returning: snapshot()) }
                     }
                     // 某些设备/中断下 completion 可能迟到，1.2s 后兜底回读。
