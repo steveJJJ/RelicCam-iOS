@@ -223,7 +223,7 @@ struct RelicCameraView: View {
                         HStack(alignment: .center, spacing: 0) {
                             RelicLcdPanel(
                                 count: shotsTaken, isoLabel: isoLabel,
-                                evSteps: 0, flashLabel: "OFF", mode: "P",
+                                evSteps: 0, flashLabel: "OFF", mode: proMode ? "M" : "P",
                                 shutterLabel: proMode ? RelicProSpec.shutterLabels[shutterIdx] : nil,
                                 battery: 3,
                                 backlightUntil: backlightUntil,
@@ -277,7 +277,7 @@ struct RelicCameraView: View {
                         VStack(alignment: .center, spacing: 0) {
                             RelicLcdPanel(
                                 count: shotsTaken, isoLabel: isoLabel,
-                                evSteps: 0, flashLabel: "OFF", mode: "P",
+                                evSteps: 0, flashLabel: "OFF", mode: proMode ? "M" : "P",
                                 shutterLabel: proMode ? RelicProSpec.shutterLabels[shutterIdx] : nil,
                                 battery: 3,
                                 backlightUntil: backlightUntil,
@@ -376,9 +376,12 @@ struct RelicCameraView: View {
         guard next != shutterIdx else { return }
         shutterIdx = next
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // 1 秒档位回显：真机验证时可直接确认手势命中与档位变化。
-        setNotice("快门 1/\(RelicProSpec.shutterLabels[next])", duration: 1.0)
-        Task { await applyProSettings() }
+        backlightUntil = Date().addingTimeInterval(2.4)
+        Task {
+            await applyProSettings()
+            // 拧档后回读设备真实曝光，LCD 直接显示「曝光 Xms ISOY」。
+            await diagnoseExposure()
+        }
     }
 
     private func stepIso(_ delta: Int) {
@@ -387,8 +390,11 @@ struct RelicCameraView: View {
         guard next != isoIdx else { return }
         isoIdx = next
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        setNotice("ISO \(RelicProSpec.isoLabels[next])", duration: 1.0)
-        Task { await applyProSettings() }
+        backlightUntil = Date().addingTimeInterval(2.4)
+        Task {
+            await applyProSettings()
+            await diagnoseExposure()
+        }
     }
 
     private func togglePro() {
@@ -396,6 +402,9 @@ struct RelicCameraView: View {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         lastActivityAt = Date()
         backlightUntil = Date().addingTimeInterval(4.0)
+        // C22：进/出 Pro 给明确回显（安卓 tvProTag 由 GONE 切 VISIBLE）——
+        // 之前 LCD 模式恒为 P，用户完全看不出铭牌是否点中。
+        setNotice(proMode ? "PRO 手动" : "AUTO 自动", duration: 1.4)
         if !proMode {
             // 安卓 toggleProMode()：退出 Pro 重置为 1/125 + ISO 400 并交回 AE。
             shutterIdx = RelicProSpec.defaultShutter
@@ -406,18 +415,30 @@ struct RelicCameraView: View {
 
     /// 把档位压到 AVCaptureDevice。进入/退出、拧档、相机重启后都要调一次。
     private func applyProSettings() async {
-        guard configuration?.device != nil else { return }
+        // C22：去掉 configuration guard —— 它曾在重启窗口期静默跳过写入，
+        // 表现为「档位变了画面没变」。设备写入由相机队列自己判空。
         if proMode {
-            // C21：A 档不能把当前测光 ISO 锁死（iOS 没有「手动快门 + 自动 ISO」），
-            // 按文档口径回落到胶卷 DX 标称感光度；手动档则用用户选的值。
+            // A 档回落到胶卷 DX 标称感光度；手动档用用户选的值。
             let iso = RelicProSpec.isoValues[isoIdx] ?? loadedStock?.nominalSpeed
-            let ok = await camera.applyManualExposure(
+            let status = await camera.applyManualExposure(
                 durationNs: RelicProSpec.shutterNs[shutterIdx],
                 iso: iso)
-            if !ok { setNotice("设备不支持手动快门") }
+            if !status.applied {
+                setNotice(status.diagnostic, duration: 2.4)
+            } else if status.mode != "custom" {
+                // 写入返回成功但模式没落地 —— 真机定位的关键信号。
+                setNotice(status.diagnostic, duration: 2.4)
+            }
         } else {
             await camera.resetManualExposure()
         }
+    }
+
+    /// C22 诊断：拧档后延迟回读设备真实曝光，确认画面为何不变。
+    private func diagnoseExposure() async {
+        try? await Task.sleep(for: .milliseconds(180))
+        let status = await camera.probeExposure()
+        setNotice(status.diagnostic, duration: 3.0)
     }
 
     private func pressKey() {

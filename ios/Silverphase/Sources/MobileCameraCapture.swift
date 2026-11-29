@@ -118,6 +118,20 @@ struct MobileCameraConfiguration: @unchecked Sendable {
     let flashModes: [AVCaptureDevice.FlashMode]
 }
 
+// C22：Pro 手动曝光的设备回读诊断。写入后把 AVFoundation 真正生效的状态
+// 带回来，真机一次就能分清「写入被拒 / 被设备钳制 / 已生效」。
+struct ProExposureStatus {
+    let applied: Bool
+    let mode: String          // custom / continuous / locked / no-device / unsupported / lock-fail
+    let durationMs: Double
+    let iso: Float
+    var diagnostic: String {
+        guard applied else { return "曝光写入失败(\(mode))" }
+        guard mode == "custom" else { return "曝光未生效:\(mode)" }
+        return String(format: "曝光 %.0fms ISO%.0f", durationMs, iso)
+    }
+}
+
 // Session and output operations are serialized on queue. The main actor uses
 // the session only to connect its preview layer and observe notifications.
 final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -435,27 +449,65 @@ final class MobileStillCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     // 改设备，与 start()/focus() 串行，否则会和 applyControls() 的 AE 复位打架。
     // 设备不支持 .custom（或当前格式不支持该快门）时返回 false，由 UI 提示，
     // 不静默假装拧动有效。
-    func applyManualExposure(durationNs: Int64?, iso: Int?) async -> Bool {
+    func applyManualExposure(durationNs: Int64?, iso: Int?) async -> ProExposureStatus {
         await withCheckedContinuation { continuation in
             queue.async {
-                guard let device = self.input?.device,
-                      device.isExposureModeSupported(.custom) else {
-                    continuation.resume(returning: false)
+                guard let device = self.input?.device else {
+                    continuation.resume(returning: ProExposureStatus(
+                        applied: false, mode: "no-device", durationMs: 0, iso: 0))
+                    return
+                }
+                guard device.isExposureModeSupported(.custom) else {
+                    continuation.resume(returning: ProExposureStatus(
+                        applied: false, mode: "unsupported", durationMs: 0, iso: 0))
                     return
                 }
                 do {
                     try device.lockForConfiguration()
                     defer { device.unlockForConfiguration() }
-                    let duration = durationNs.map {
+                    // C22：先钳制到 activeFormat 支持范围，再写入。超出范围的
+                    // duration 在部分设备上会被静默忽略，表现为「档位变了画面没变」。
+                    let requested = durationNs.map {
                         CMTime(value: $0, timescale: 1_000_000_000, flags: [], epoch: 0)
+                    }
+                    let duration = requested.map { r -> CMTime in
+                        let lo = device.activeFormat.minExposureDuration
+                        let hi = device.activeFormat.maxExposureDuration
+                        if CMTimeCompare(r, lo) < 0 { return lo }
+                        if CMTimeCompare(r, hi) > 0 { return hi }
+                        return r
                     } ?? device.exposureDuration
                     let isoValue = iso.map(Float.init) ?? device.iso
                     device.setExposureModeCustom(duration: duration, iso: isoValue,
                                                  completionHandler: nil)
-                    continuation.resume(returning: true)
+                    // 回读设备真实状态：custom 是否落地、时长/感光度是否被钳制。
+                    let actual = device.exposureMode == .custom ? "custom" : "\(device.exposureMode)"
+                    continuation.resume(returning: ProExposureStatus(
+                        applied: true, mode: actual,
+                        durationMs: CMTimeGetSeconds(device.exposureDuration) * 1000,
+                        iso: device.iso))
                 } catch {
-                    continuation.resume(returning: false)
+                    continuation.resume(returning: ProExposureStatus(
+                        applied: false, mode: "lock-fail", durationMs: 0, iso: 0))
                 }
+            }
+        }
+    }
+
+    /// C22 诊断：不写入，只读当前设备曝光状态（用于确认退出 Pro 后是否回到 AE）。
+    func probeExposure() async -> ProExposureStatus {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let device = self.input?.device else {
+                    continuation.resume(returning: ProExposureStatus(
+                        applied: false, mode: "no-device", durationMs: 0, iso: 0))
+                    return
+                }
+                let mode = "\(device.exposureMode)"
+                continuation.resume(returning: ProExposureStatus(
+                    applied: true, mode: mode,
+                    durationMs: CMTimeGetSeconds(device.exposureDuration) * 1000,
+                    iso: device.iso))
             }
         }
     }
