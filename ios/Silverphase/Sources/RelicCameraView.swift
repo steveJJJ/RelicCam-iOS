@@ -239,11 +239,11 @@ struct RelicCameraView: View {
                             RelicFunctionKeys(axis: .horizontal, ui: ui, onPress: pressKey)
                         }
                         .padding(.horizontal, ui.topPad).padding(.top, ui.topPad)
-                        // C24：只让实际控件条接收点击；Spacer 留白不再吞掉机身按键。
-                        .allowsHitTesting(true)
+                        // C25：只让透明 Spacer 退出命中；容器保持参与，否则整棵子树被关。
                         Spacer()
+                            .allowsHitTesting(false)
                     }
-                    .allowsHitTesting(false)
+                    .zIndex(30)   // C25：机身控件永在 Pro 热区(zIndex 20)之上，先于热区命中
 
                     // CONTAX T3 铭牌：单击进出 Pro；竖屏左右滑调 ISO（安卓 onBrandTouch）。
                     // C23：复刻安卓 ACTION_MOVE 的「累积位移 + 走一档即锁」——
@@ -272,9 +272,11 @@ struct RelicCameraView: View {
                                 // 没走过档、位移也很小 → 当作点击进出 Pro（安卓 ACTION_UP）。
                                 if !stepped, abs(dx) < 14, abs(dy) < 14 { togglePro() }
                             })
+                        .zIndex(30)   // C25：铭牌同在控件层，确保点击/滑动不被热区抢
 
                     VStack {
                         Spacer()
+                            .allowsHitTesting(false)   // C25：留白不拦截，按钮照常可点
                         RelicBottomBar(
                             ui: ui,
                             filmID: loadedStock?.id ?? "",
@@ -286,10 +288,8 @@ struct RelicCameraView: View {
                             onShutter: { Task { await takePhoto() } },
                             onDarkroom: { lastActivityAt = Date(); setNotice("暗房 →", duration: 1.2); openDarkroom() }
                         )
-                        // C24：底栏本体可点，Spacer 留白不可点 —— 防透明层抢触摸。
-                        .allowsHitTesting(true)
                     }
-                    .allowsHitTesting(false)
+                    .zIndex(30)   // C25：底栏三键永在热区之上
                 } else {
                     // 横屏：左侧栏 LCD + 三键竖排 + 铭牌；右侧栏 暗房/快门/胶卷
                     HStack(spacing: 0) {
@@ -306,6 +306,7 @@ struct RelicCameraView: View {
                             RelicFunctionKeys(axis: .vertical, ui: ui, onPress: pressKey)
                                 .padding(.top, 18 * ui.s)
                             Spacer(minLength: 0)
+                                .allowsHitTesting(false)   // C25：留白不拦截
                             // 安卓横屏：铭牌在左栏最下角，绝不落入取景窗
                             // 横屏：铭牌只负责进出 Pro；ISO 走右侧竖缝（安卓口径）。
                             RelicT3Logo(width: ui.logoW)
@@ -314,11 +315,12 @@ struct RelicCameraView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { togglePro() }
                         }
-                        .frame(width: ui.lcdLandscape.width + 40 * ui.s)
                         .padding(.leading, 18 * ui.s)
                         Spacer(minLength: 0)
+                            .allowsHitTesting(false)
                         VStack(alignment: .center, spacing: 0) {
                             Spacer(minLength: 0)
+                                .allowsHitTesting(false)
                             RelicDarkroomPlate(ui: ui) {
                                 lastActivityAt = Date(); setNotice("暗房 →", duration: 1.2); openDarkroom()
                             }
@@ -333,10 +335,11 @@ struct RelicCameraView: View {
                                 .frame(width: ui.wing, height: ui.wing)
                                 .onTapGesture { lastActivityAt = Date(); setNotice("装卷页 →", duration: 1.2); openFilmPicker() }
                             Spacer(minLength: 0)
+                                .allowsHitTesting(false)
                         }
-                        .frame(width: ui.wing + 24 * ui.s)
                         .padding(.trailing, 50 * ui.s)
                     }
+                    .zIndex(30)   // C25：横屏两侧控件永在热区之上
                 }
 
                 // ---- ⑤ 过卷动画（拍完黑底胶卷前进，看不到成片）----
