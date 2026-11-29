@@ -43,37 +43,16 @@ private struct RelicUI {
     var logoBottom: CGFloat { 147 * s }   // 安卓 logo 中心离底 158dp − 半高 11dp
 }
 
-// MARK: - Pro 手动档位表（对齐安卓 MainActivity.shutterSteps / isoSteps）
-//
-// 快门 8 档：1/500 → 1/5。1/5 是外闪标定档（安卓 S25U HAL 会钳到 176ms），
-// iOS 侧不接外闪但档位表保持一致，方便后续 P4 复用同一份口径。
-// 顺序：index 越小越快；撞两端停住，不循环（安卓 11-19 用户拍板）。
-private enum RelicProSpec {
-    static let shutterNs: [Int64] = [
-        2_000_000, 4_000_000, 8_000_000, 16_666_667,
-        33_333_333, 66_666_667, 125_000_000, 200_000_000,
-    ]
-    static let shutterLabels = ["500", "250", "125", "60", "30", "15", "8", "5"]
-    /// 取景窗 500/125/30/LT 四档刻度：速度落在两档之间时两档都亮。
-    static let shutterLit: [Set<String>] = [
-        ["500"], ["500", "125"], ["125"], ["125", "30"],
-        ["30"], ["30", "LT"], ["30", "LT"], ["LT"],
-    ]
-    static let isoValues: [Int?] = [nil, 100, 200, 400, 800, 1600, 3200]
-    static let isoLabels = ["A", "100", "200", "400", "800", "1600", "3200"]
-    static let defaultShutter = 2   // 1/125
-    static let defaultISO = 3       // ISO 400
-    /// 一次手势只走一档所需的滑动距离（安卓 72dp，iOS 按机身缩放系数换算）。
-    static func stepPoints(_ ui: RelicUI) -> CGFloat { 72 * ui.s }
-}
+// C26：iOS 放弃 Pro 手动档 —— 真机上铭牌/取景窗热区反复误触、始终不稳，
+// 且 iOS 没有外闪标定的实际诉求。RAW 底片改由「工程师开关 rawNegativeEnabled」
+// 和「相册导入 ProRAW」两条路提供，拍照交互回归干净的 T3 机身。
 
 struct RelicCameraView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     let loadedStock: Stock?
     let shotsRemaining: Int
-    /// 第三个参数是本帧真实感光度（Pro 手动档）；nil 表示沿用胶卷 DX 标称值。
-    let shoot: (Data, MobileCaptureFormat, Int?) async -> Bool
+    let shoot: (Data, MobileCaptureFormat) async -> Bool
     let openFilmPicker: () -> Void
     let openDarkroom: () -> Void
 
@@ -95,14 +74,6 @@ struct RelicCameraView: View {
     @State private var focusMode = 0          // 0=OFF 1=ON(合焦) 2=FAST(失焦) 3=SLOW(AFL)
     @State private var backlightUntil = Date.distantPast
     @State private var advancing = false      // 过卷动画
-
-    // Pro 手动档（C20）：单击 CONTAX 铭牌进出；竖屏铭牌左右滑调 ISO，
-    // 取景窗右侧快门刻度上下推调快门，横屏右侧竖缝上下推调 ISO。
-    @State private var proMode = false
-    @State private var shutterIdx = RelicProSpec.defaultShutter
-    @State private var isoIdx = RelicProSpec.defaultISO
-    /// 铭牌本次手势是否已走过 ISO 档（安卓 brandIsoStepped）：一档一锁，防连续跳档。
-    @State private var brandIsoStepped = false
 
     private let lens: MobileCameraLens = .wide
     private let maxShots = 36
@@ -165,54 +136,11 @@ struct RelicCameraView: View {
                         content: content, gate: gate, portrait: portrait,
                         now: timeline.date, lastActivityAt: lastActivityAt,
                         focusMode: focusMode, shutterFlash: shutterFlash,
-                        shutterLit: proMode ? RelicProSpec.shutterLit[shutterIdx] : ["125", "30"],
-                        alwaysOn: proMode,
+                        shutterLit: ["125", "30"], alwaysOn: false,
                         filmBrand: loadedStock?.brand ?? "FILM",
                         filmName: loadedStock?.name ?? ""
                     )
                     .allowsHitTesting(false)
-                }
-
-                // ---- ②b Pro 手势带（对齐安卓：快门刻度推拉 + 横屏 ISO 竖缝）----
-                // C21 修复：原 Color.clear 在部分 iOS 版本不参与 hit test，且被机身
-                // 控制层的 Spacer 抢走触摸，表现为「快门推了没反应」。改用极淡
-                // Rectangle（有实际绘制内容）+ zIndex 抬到最上层，保证手势命中。
-                // 只在 Pro 下挂上，退出 Pro 立刻不拦截触摸。
-                if proMode {
-                    let scaleX = content.maxX - content.width * 0.075
-                    Rectangle()
-                        .fill(Color.white.opacity(0.001))
-                        .frame(width: 42, height: content.height * 0.46)
-                        .position(x: scaleX - 21,
-                                  y: content.minY + content.height * 0.48)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 12 * ui.s)
-                            .onEnded { value in
-                                let dy = value.translation.height
-                                if dy <= -RelicProSpec.stepPoints(ui) { stepShutter(-1) }
-                                else if dy >= RelicProSpec.stepPoints(ui) { stepShutter(1) }
-                            })
-                        .zIndex(20)
-
-                    if !portrait {
-                        // 横屏：取景窗右缘 ↔ 快门键之间的竖缝，上滑 = ISO 变大。
-                        // C24：原热区 height = h（全高）+ zIndex(20)，直接压在右栏
-                        // 暗房/胶卷键上，点它们等于点热区 → 底栏「失效」。改为只覆盖
-                        // 取景窗中段，避开右栏顶部暗房与底部胶卷。
-                        let zoneX = content.maxX + 6 * ui.s + 21 * ui.s
-                        Rectangle()
-                            .fill(Color.white.opacity(0.001))
-                            .frame(width: 42 * ui.s, height: content.height * 0.46)
-                            .position(x: zoneX, y: content.minY + content.height * 0.48)
-                            .contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 12 * ui.s)
-                                .onEnded { value in
-                                    let dy = value.translation.height
-                                    if dy <= -RelicProSpec.stepPoints(ui) { stepIso(1) }
-                                    else if dy >= RelicProSpec.stepPoints(ui) { stepIso(-1) }
-                                })
-                            .zIndex(20)
-                    }
                 }
 
                 // ---- ③ 快门反馈白闪 ----
@@ -228,8 +156,8 @@ struct RelicCameraView: View {
                         HStack(alignment: .center, spacing: 0) {
                             RelicLcdPanel(
                                 count: shotsTaken, isoLabel: isoLabel,
-                                evSteps: 0, flashLabel: "OFF", mode: proMode ? "M" : "P",
-                                shutterLabel: proMode ? RelicProSpec.shutterLabels[shutterIdx] : nil,
+                                evSteps: 0, flashLabel: "OFF", mode: "P",
+                                shutterLabel: nil,
                                 battery: 3,
                                 backlightUntil: backlightUntil,
                                 message: notice, messageUntil: noticeUntil
@@ -243,36 +171,13 @@ struct RelicCameraView: View {
                         Spacer()
                             .allowsHitTesting(false)
                     }
-                    .zIndex(30)   // C25：机身控件永在 Pro 热区(zIndex 20)之上，先于热区命中
+                    .zIndex(30)   // 机身控件置于预览/标记层之上
 
-                    // CONTAX T3 铭牌：单击进出 Pro；竖屏左右滑调 ISO（安卓 onBrandTouch）。
-                    // C23：复刻安卓 ACTION_MOVE 的「累积位移 + 走一档即锁」——
-                    // 旧版在 onEnded 一次性判 72pt，抬手若回落或斜滑就整段失效。
+                    // CONTAX T3 铭牌：纯装饰（C26 放弃 Pro 后不再响应点击/滑动）。
                     RelicT3Logo(width: ui.logoW)
                         .opacity(0.92)
                         .position(x: w / 2, y: logoCenterY)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                guard proMode, !brandIsoStepped else { return }
-                                let dx = value.translation.width
-                                let dy = value.translation.height
-                                // 安卓：18dp 进拖拽态（方向 1.2:1），累积到 72dp 走一档即锁。
-                                guard abs(dx) >= 18 * ui.s, abs(dx) > abs(dy) * 1.2 else { return }
-                                guard abs(dx) >= RelicProSpec.stepPoints(ui) else { return }
-                                brandIsoStepped = true
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                stepIso(dx > 0 ? 1 : -1)
-                            }
-                            .onEnded { value in
-                                let dx = value.translation.width
-                                let dy = value.translation.height
-                                let stepped = brandIsoStepped
-                                brandIsoStepped = false
-                                // 没走过档、位移也很小 → 当作点击进出 Pro（安卓 ACTION_UP）。
-                                if !stepped, abs(dx) < 14, abs(dy) < 14 { togglePro() }
-                            })
-                        .zIndex(30)   // C25：铭牌同在控件层，确保点击/滑动不被热区抢
+                        .allowsHitTesting(false)
 
                     VStack {
                         Spacer()
@@ -289,15 +194,15 @@ struct RelicCameraView: View {
                             onDarkroom: { lastActivityAt = Date(); setNotice("暗房 →", duration: 1.2); openDarkroom() }
                         )
                     }
-                    .zIndex(30)   // C25：底栏三键永在热区之上
+                    .zIndex(30)   // 底栏置于预览层之上
                 } else {
                     // 横屏：左侧栏 LCD + 三键竖排 + 铭牌；右侧栏 暗房/快门/胶卷
                     HStack(spacing: 0) {
                         VStack(alignment: .center, spacing: 0) {
                             RelicLcdPanel(
                                 count: shotsTaken, isoLabel: isoLabel,
-                                evSteps: 0, flashLabel: "OFF", mode: proMode ? "M" : "P",
-                                shutterLabel: proMode ? RelicProSpec.shutterLabels[shutterIdx] : nil,
+                                evSteps: 0, flashLabel: "OFF", mode: "P",
+                                shutterLabel: nil,
                                 battery: 3,
                                 backlightUntil: backlightUntil,
                                 message: notice, messageUntil: noticeUntil
@@ -307,13 +212,12 @@ struct RelicCameraView: View {
                                 .padding(.top, 18 * ui.s)
                             Spacer(minLength: 0)
                                 .allowsHitTesting(false)   // C25：留白不拦截
-                            // 安卓横屏：铭牌在左栏最下角，绝不落入取景窗
-                            // 横屏：铭牌只负责进出 Pro；ISO 走右侧竖缝（安卓口径）。
+                            // 安卓横屏：铭牌在左栏最下角，绝不落入取景窗。
+                            // C26：纯装饰，不再响应点击。
                             RelicT3Logo(width: ui.logoW)
                                 .opacity(0.92)
                                 .padding(.bottom, ui.bottomPad)
-                                .contentShape(Rectangle())
-                                .onTapGesture { togglePro() }
+                                .allowsHitTesting(false)
                         }
                         .padding(.leading, 18 * ui.s)
                         Spacer(minLength: 0)
@@ -339,7 +243,7 @@ struct RelicCameraView: View {
                         }
                         .padding(.trailing, 50 * ui.s)
                     }
-                    .zIndex(30)   // C25：横屏两侧控件永在热区之上
+                    .zIndex(30)   // 横屏控件置于预览层之上
                 }
 
                 // ---- ⑤ 过卷动画（拍完黑底胶卷前进，看不到成片）----
@@ -385,83 +289,10 @@ struct RelicCameraView: View {
 
     // MARK: - 状态派生
     private var isoLabel: String {
-        if proMode { return RelicProSpec.isoLabels[isoIdx] }
-        return loadedStock?.nominalSpeed.map(String.init) ?? "A"
+        loadedStock?.nominalSpeed.map(String.init) ?? "A"
     }
 
     // C15：拍照成功不再弹文字提示；notice 只保留给 LCD 的异常告警。
-
-    // MARK: - Pro 手势：一次手势只走一档，撞两端停住（不循环）
-    private func stepShutter(_ delta: Int) {
-        guard proMode else { return }
-        let next = min(max(shutterIdx + delta, 0), RelicProSpec.shutterLabels.count - 1)
-        guard next != shutterIdx else { return }
-        shutterIdx = next
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        backlightUntil = Date().addingTimeInterval(2.4)
-        Task {
-            await applyProSettings()
-            // 拧档后回读设备真实曝光，LCD 直接显示「曝光 Xms ISOY」。
-            await diagnoseExposure()
-        }
-    }
-
-    private func stepIso(_ delta: Int) {
-        guard proMode else { return }
-        let next = min(max(isoIdx + delta, 0), RelicProSpec.isoLabels.count - 1)
-        guard next != isoIdx else { return }
-        isoIdx = next
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        backlightUntil = Date().addingTimeInterval(2.4)
-        Task {
-            await applyProSettings()
-            await diagnoseExposure()
-        }
-    }
-
-    private func togglePro() {
-        proMode.toggle()
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        lastActivityAt = Date()
-        backlightUntil = Date().addingTimeInterval(4.0)
-        // C22：进/出 Pro 给明确回显（安卓 tvProTag 由 GONE 切 VISIBLE）——
-        // 之前 LCD 模式恒为 P，用户完全看不出铭牌是否点中。
-        setNotice(proMode ? "PRO 手动" : "AUTO 自动", duration: 1.4)
-        if !proMode {
-            // 安卓 toggleProMode()：退出 Pro 重置为 1/125 + ISO 400 并交回 AE。
-            shutterIdx = RelicProSpec.defaultShutter
-            isoIdx = RelicProSpec.defaultISO
-        }
-        Task { await applyProSettings() }
-    }
-
-    /// 把档位压到 AVCaptureDevice。进入/退出、拧档、相机重启后都要调一次。
-    private func applyProSettings() async {
-        // C22：去掉 configuration guard —— 它曾在重启窗口期静默跳过写入，
-        // 表现为「档位变了画面没变」。设备写入由相机队列自己判空。
-        if proMode {
-            // A 档回落到胶卷 DX 标称感光度；手动档用用户选的值。
-            let iso = RelicProSpec.isoValues[isoIdx] ?? loadedStock?.nominalSpeed
-            let status = await camera.applyManualExposure(
-                durationNs: RelicProSpec.shutterNs[shutterIdx],
-                iso: iso)
-            if !status.applied {
-                setNotice(status.diagnostic, duration: 2.4)
-            } else if status.mode != "custom" {
-                // 写入返回成功但模式没落地 —— 真机定位的关键信号。
-                setNotice(status.diagnostic, duration: 2.4)
-            }
-        } else {
-            await camera.resetManualExposure()
-        }
-    }
-
-    /// C22 诊断：拧档后延迟回读设备真实曝光，确认画面为何不变。
-    private func diagnoseExposure() async {
-        try? await Task.sleep(for: .milliseconds(180))
-        let status = await camera.probeExposure()
-        setNotice(status.diagnostic, duration: 3.0)
-    }
 
     private func pressKey() {
         lastActivityAt = Date()
@@ -482,11 +313,7 @@ struct RelicCameraView: View {
         defer { capturing = false }
         do {
             let result = try await camera.capture(lens: lens, flash: .off, portrait: false, mirrored: false)
-            // Pro 手动 ISO 写进帧记录，C16/C19 的 EXIF 会如实带出；A 档沿用胶卷 DX。
-            let realISO: Int? = proMode
-                ? (RelicProSpec.isoValues[isoIdx] ?? loadedStock?.nominalSpeed)
-                : nil
-            let ok = await shoot(result.data, result.format, realISO)
+            let ok = await shoot(result.data, result.format)
             withAnimation(.easeOut(duration: 0.12)) { shutterFlash = true }
             withAnimation(.easeIn(duration: 0.25)) { advancing = true }
             Task {
@@ -529,14 +356,14 @@ struct RelicCameraView: View {
         // 已有配置且预览在跑 → 不重复启动。缺任一（后台被停 / 中断被清）→ 重建。
         if configuration != nil && previewing { return }
         do {
-            let pref = RelicCaptureOptions()
+            // C26：RAW 负片由工程师开关 rawNegativeEnabled 决定（同步从存储读一次）。
+            // 默认关 → 普通用户走 HEIC/JPEG；开了 → ProRAW/Bayer DNG 落卷进引擎 RAW 会话。
+            let pref = await RelicRollStore.shared.loadOptions()
             let cfg = try await camera.start(lens: lens, portrait: false,
                                              prefersRAW: pref.rawNegativeEnabled,
                                              prefers12MP: true)
             configuration = cfg
             previewing = false   // 让新 device 的预览层重新挂载并置 opacity
-            // start() 内 applyControls() 会把曝光复位成连续 AE；Pro 档要重新压回手动值。
-            if proMode { Task { await applyProSettings() } }
         } catch {
             configuration = nil
             setNotice("相机启动失败：\(error.localizedDescription)")

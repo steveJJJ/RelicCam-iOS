@@ -68,6 +68,7 @@ struct RelicDarkroomView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var rolls: [RollRecord] = []
     @State private var selected: RollRecord? = nil
+    @State private var showingPhotoImport = false
     @State private var phase: Phase = .choose
     @State private var errorMessage: String? = nil
     @State private var diagnostic = ""
@@ -148,6 +149,18 @@ struct RelicDarkroomView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
+                // C26：暗房主页提供「导入」入口 —— 把相册里的 ProRAW / 照片装成新卷。
+                // 对齐安卓 GalleryActivity 的 btnImport（导入的照片本来就去暗房冲洗）。
+                if phase == .choose {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            showingPhotoImport = true
+                        } label: {
+                            Label("导入", systemImage: "square.and.arrow.down")
+                        }
+                        .foregroundColor(.yellow)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     // 成片页「完成」回暗房主页；只有暗房主页的「关闭」才退出整个暗房。
                     Button(phase == .gallery ? "完成" : "关闭") {
@@ -158,6 +171,14 @@ struct RelicDarkroomView: View {
                         }
                     }
                     .foregroundColor(.yellow)
+                }
+            }
+            .sheet(isPresented: $showingPhotoImport, onDismiss: {
+                Task { @MainActor in await reloadRolls() }
+            }) {
+                RelicPhotoImportView { _, _ in
+                    // 导入完成：刷新卷列表即可，新卷出现在「待冲洗胶卷」区。
+                    Task { @MainActor in await reloadRolls() }
                 }
             }
             .alert("冲洗出错", isPresented: Binding(
