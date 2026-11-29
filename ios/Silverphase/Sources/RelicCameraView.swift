@@ -196,11 +196,14 @@ struct RelicCameraView: View {
 
                     if !portrait {
                         // 横屏：取景窗右缘 ↔ 快门键之间的竖缝，上滑 = ISO 变大。
+                        // C24：原热区 height = h（全高）+ zIndex(20)，直接压在右栏
+                        // 暗房/胶卷键上，点它们等于点热区 → 底栏「失效」。改为只覆盖
+                        // 取景窗中段，避开右栏顶部暗房与底部胶卷。
                         let zoneX = content.maxX + 6 * ui.s + 21 * ui.s
                         Rectangle()
                             .fill(Color.white.opacity(0.001))
-                            .frame(width: 42 * ui.s, height: h)
-                            .position(x: zoneX, y: h / 2)
+                            .frame(width: 42 * ui.s, height: content.height * 0.46)
+                            .position(x: zoneX, y: content.minY + content.height * 0.48)
                             .contentShape(Rectangle())
                             .gesture(DragGesture(minimumDistance: 12 * ui.s)
                                 .onEnded { value in
@@ -236,9 +239,11 @@ struct RelicCameraView: View {
                             RelicFunctionKeys(axis: .horizontal, ui: ui, onPress: pressKey)
                         }
                         .padding(.horizontal, ui.topPad).padding(.top, ui.topPad)
+                        // C24：只让实际控件条接收点击；Spacer 留白不再吞掉机身按键。
+                        .allowsHitTesting(true)
                         Spacer()
                     }
-                    .allowsHitTesting(true)
+                    .allowsHitTesting(false)
 
                     // CONTAX T3 铭牌：单击进出 Pro；竖屏左右滑调 ISO（安卓 onBrandTouch）。
                     // C23：复刻安卓 ACTION_MOVE 的「累积位移 + 走一档即锁」——
@@ -277,12 +282,14 @@ struct RelicCameraView: View {
                             filmName: loadedStock?.name ?? "",
                             capturing: capturing,
                             enabled: loadedStock != nil && shotsRemaining > 0,
-                            onFilm: { lastActivityAt = Date(); openFilmPicker() },
+                            onFilm: { lastActivityAt = Date(); setNotice("装卷页 →", duration: 1.2); openFilmPicker() },
                             onShutter: { Task { await takePhoto() } },
-                            onDarkroom: { lastActivityAt = Date(); openDarkroom() }
+                            onDarkroom: { lastActivityAt = Date(); setNotice("暗房 →", duration: 1.2); openDarkroom() }
                         )
+                        // C24：底栏本体可点，Spacer 留白不可点 —— 防透明层抢触摸。
+                        .allowsHitTesting(true)
                     }
-                    .allowsHitTesting(true)
+                    .allowsHitTesting(false)
                 } else {
                     // 横屏：左侧栏 LCD + 三键竖排 + 铭牌；右侧栏 暗房/快门/胶卷
                     HStack(spacing: 0) {
@@ -307,13 +314,13 @@ struct RelicCameraView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { togglePro() }
                         }
+                        .frame(width: ui.lcdLandscape.width + 40 * ui.s)
                         .padding(.leading, 18 * ui.s)
-                        .allowsHitTesting(true)
                         Spacer(minLength: 0)
                         VStack(alignment: .center, spacing: 0) {
                             Spacer(minLength: 0)
                             RelicDarkroomPlate(ui: ui) {
-                                lastActivityAt = Date(); openDarkroom()
+                                lastActivityAt = Date(); setNotice("暗房 →", duration: 1.2); openDarkroom()
                             }
                             RelicShutterButton(ui: ui, capturing: capturing,
                                                enabled: loadedStock != nil && shotsRemaining > 0) {
@@ -324,11 +331,11 @@ struct RelicCameraView: View {
                                          brand: loadedStock?.brand ?? "FILM",
                                          name: loadedStock?.name ?? "")
                                 .frame(width: ui.wing, height: ui.wing)
-                                .onTapGesture { lastActivityAt = Date(); openFilmPicker() }
+                                .onTapGesture { lastActivityAt = Date(); setNotice("装卷页 →", duration: 1.2); openFilmPicker() }
                             Spacer(minLength: 0)
                         }
+                        .frame(width: ui.wing + 24 * ui.s)
                         .padding(.trailing, 50 * ui.s)
-                        .allowsHitTesting(true)
                     }
                 }
 
