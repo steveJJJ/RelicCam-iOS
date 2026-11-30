@@ -24,6 +24,9 @@ struct RelicPhotoInfo {
     let dateImprint: String
     let aperture: String
     let focalLength: String
+    /// C29：原片真实落盘格式（dng/heic/jpg/arw…）。优先取带框成片 EXIF 的
+    /// source_format（C28 写入），旧成片无此字段时回退帧记录的 handle 扩展名。
+    let sourceFormat: String
 
     static func load(url: URL, roll: RollRecord?, frameIndex: Int) -> RelicPhotoInfo {
         var user: [String: Any] = [:]
@@ -83,10 +86,18 @@ struct RelicPhotoInfo {
         let focal = (exif[kCGImagePropertyExifFocalLength as String] as? Double)
             .flatMap { "\(formatNumber($0)) mm" } ?? "35 mm"
 
+        // C29：原片格式优先取 C28 写进带框成片 EXIF 的真实落盘扩展名；
+        // 旧成片（C28 前冲洗）EXIF 无此字段，回退到帧记录的底片文件名扩展名。
+        let rawExt = (user["source_format"] as? String)?
+            .lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let handleExt: String? = frame.map { ($0.handle as NSString).pathExtension.lowercased() }
+        let sourceFormat = Self.formatSourceLabel(rawExt ?? handleExt)
+
         return RelicPhotoInfo(filmName: filmName, filmID: filmID,
                               printName: printName, iso: isoText, taken: takenText,
                               frame: frameNo, frameStyle: styleText, dateImprint: dateText,
-                              aperture: aperture, focalLength: focal)
+                              aperture: aperture, focalLength: focal,
+                              sourceFormat: sourceFormat)
     }
 
     private static func formatTime(_ ms: Int64?) -> String? {
@@ -100,6 +111,18 @@ struct RelicPhotoInfo {
     private static func formatNumber(_ v: Double) -> String {
         if v.rounded() == v { return "\(Int(v))" }
         return String(format: "%.1f", v)
+    }
+
+    /// C29：把落盘扩展名翻译成一眼能判读的标签。
+    /// dng = 真 RAW；heic/jpg = 降级或未开 RAW；arw/nef 等 = 相册导入的第三方 RAW。
+    private static func formatSourceLabel(_ ext: String?) -> String {
+        guard let ext, !ext.isEmpty else { return "未知" }
+        switch ext {
+        case "dng": return "DNG · RAW 原片"
+        case "heic": return "HEIC · 非 RAW"
+        case "jpg", "jpeg": return "JPEG · 非 RAW"
+        default: return ext.uppercased() + " · RAW 原片"
+        }
     }
 }
 
@@ -124,6 +147,7 @@ struct RelicPhotoInfoSheet: View {
                     LabeledContent("帧号", value: info.frame)
                     LabeledContent("光圈", value: info.aperture)
                     LabeledContent("焦距", value: info.focalLength)
+                    LabeledContent("原片格式", value: info.sourceFormat)
                 }
                 Section("成片处理") {
                     LabeledContent("相框", value: info.frameStyle)
