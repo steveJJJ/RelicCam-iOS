@@ -113,6 +113,9 @@ struct RelicPrintMeta: Sendable {
     let filmDisplayName: String
     let filmStockId: String
     let printStockId: String
+    /// C28：原片真实落盘格式（dng/heic/jpg/arw/nef…），取自 frame.handle 扩展名。
+    /// 不是开关状态——降级成 HEIC 就写 heic，导出后可从 EXIF 反查拍摄时到底出了什么。
+    let sourceFormat: String
 }
 
 private struct RelicRenderJob: Sendable {
@@ -283,7 +286,8 @@ enum RelicPrintRenderer {
         RelicPrintMeta(rollId: roll.rollId, frameIndex: frame.index,
                        takenAtMs: frame.takenAtMs, iso: frame.iso,
                        filmDisplayName: display, filmStockId: roll.filmStockId,
-                       printStockId: roll.printStockId)
+                       printStockId: roll.printStockId,
+                       sourceFormat: (frame.handle as NSString).pathExtension.lowercased())
     }
 
     /// 母片纯净自检：只查元数据，不解码像素。返回 nil=干净；非 nil=污染原因。
@@ -464,6 +468,8 @@ enum RelicPrintRenderer {
             "frame_style": style.rawValue,
             "date_imprint": dateOn,
             "engine": "Relic Cam + SpektraLab Engine",
+            // C28：原片真实格式，导出到电脑后查 EXIF UserComment.source_format 即可确认真伪。
+            "source_format": meta.sourceFormat,
         ]
         let commentJSON = (try? JSONSerialization.data(withJSONObject: comment, options: []))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
