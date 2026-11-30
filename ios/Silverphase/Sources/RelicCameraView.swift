@@ -67,6 +67,9 @@ struct RelicCameraView: View {
     @State private var notice: String?
     @State private var noticeUntil = Date.distantPast
     @State private var showingDenied = false
+    // C27：顶栏「设置」键 → 设置面板（RAW 原片底片开关 + 相册导入入口）
+    @State private var showingSettings = false
+    @State private var rawEnabled = false
 
     // 取景器交互状态（驱动指示灯闪烁 / 自动熄灭）
     @State private var lastActivityAt = Date()
@@ -164,7 +167,8 @@ struct RelicCameraView: View {
                             )
                             .frame(width: ui.lcdPortrait.width, height: ui.lcdPortrait.height)
                             Spacer(minLength: 0)
-                            RelicFunctionKeys(axis: .horizontal, ui: ui, onPress: pressKey)
+                            RelicFunctionKeys(axis: .horizontal, ui: ui, onPress: pressKey,
+                                              onSettings: { showingSettings = true })
                         }
                         .padding(.horizontal, ui.topPad).padding(.top, ui.topPad)
                         // C25：只让透明 Spacer 退出命中；容器保持参与，否则整棵子树被关。
@@ -208,7 +212,8 @@ struct RelicCameraView: View {
                                 message: notice, messageUntil: noticeUntil
                             )
                             .frame(width: ui.lcdLandscape.width, height: ui.lcdLandscape.height)
-                            RelicFunctionKeys(axis: .vertical, ui: ui, onPress: pressKey)
+                            RelicFunctionKeys(axis: .vertical, ui: ui, onPress: pressKey,
+                                              onSettings: { showingSettings = true })
                                 .padding(.top, 18 * ui.s)
                             Spacer(minLength: 0)
                                 .allowsHitTesting(false)   // C25：留白不拦截
@@ -285,6 +290,30 @@ struct RelicCameraView: View {
         } message: {
             Text("需要在系统设置里允许使用相机。")
         }
+        // C27：顶栏「设置」键 → 设置面板。RAW 开关写回存储并即时生效；
+        // 「相册导入 RAW」关掉面板后交给 Root 走暗房导入页。
+        .sheet(isPresented: $showingSettings) {
+            RelicSettingsView(currentRAW: rawEnabled,
+                              onRAWChanged: { enabled in Task { await applyRAWPreference(enabled) } },
+                              onOpenImport: {
+                // 面板 dismiss 与暗房 sheet 弹出错开一帧，避免两个 sheet 切换冲突。
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    openDarkroom()
+                }
+            })
+        }
+    }
+
+    /// C27：用户拨动 RAW 开关才走这里 —— 落盘 + 运行时生效 + LCD 回显。
+    /// 会话已在跑时只换偏好并重建预拍设置，不重启相机（避免黑屏/中断）。
+    private func applyRAWPreference(_ enabled: Bool) async {
+        var opts = await RelicRollStore.shared.loadOptions()
+        opts.rawNegativeEnabled = enabled
+        await RelicRollStore.shared.saveOptions(opts)
+        _ = await camera.updateCapturePreferences(prefersRAW: enabled, prefers12MP: true)
+        rawEnabled = enabled
+        setNotice(enabled ? "RAW 底片已开" : "HEIC 底片已恢复", duration: 1.8)
     }
 
     // MARK: - 状态派生
@@ -359,6 +388,8 @@ struct RelicCameraView: View {
             // C26：RAW 负片由工程师开关 rawNegativeEnabled 决定（同步从存储读一次）。
             // 默认关 → 普通用户走 HEIC/JPEG；开了 → ProRAW/Bayer DNG 落卷进引擎 RAW 会话。
             let pref = await RelicRollStore.shared.loadOptions()
+            // C27：同步开关 UI —— 存储里可能已被上次打开过 RAW，面板不能显示默认关。
+            rawEnabled = pref.rawNegativeEnabled
             let cfg = try await camera.start(lens: lens, portrait: false,
                                              prefersRAW: pref.rawNegativeEnabled,
                                              prefers12MP: true)
@@ -543,6 +574,7 @@ private struct RelicFunctionKeys: View {
     let axis: RelicKeyAxis
     let ui: RelicUI
     let onPress: () -> Void
+    let onSettings: () -> Void   // C27：第三个键（三条滑杆）打开设置面板
 
     var body: some View {
         Group {
@@ -556,7 +588,7 @@ private struct RelicFunctionKeys: View {
 
     private var keys: some View {
         ForEach(0..<3, id: \.self) { i in
-            Button(action: onPress) { RelicKey(kind: i, ui: ui) }
+            Button(action: { if i == 2 { onSettings() } else { onPress() } }) { RelicKey(kind: i, ui: ui) }
                 .buttonStyle(.plain)
                 .frame(width: ui.key, height: ui.key)
         }
