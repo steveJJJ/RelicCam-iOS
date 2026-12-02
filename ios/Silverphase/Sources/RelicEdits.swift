@@ -38,9 +38,9 @@ private struct RelicRollEdits: Codable, Sendable {
     let rollId: String
     var frames: [Int: RelicFrameEdit]
 
-    init(rollId: String) {
+    init(rollId: String, frames: [Int: RelicFrameEdit] = [:]) {
         self.rollId = rollId
-        self.frames = [:]
+        self.frames = frames
     }
 }
 
