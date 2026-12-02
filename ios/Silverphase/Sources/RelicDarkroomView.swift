@@ -70,6 +70,8 @@ struct RelicDarkroomView: View {
     @State private var selected: RollRecord? = nil
     @State private var showingPhotoImport = false
     @State private var phase: Phase = .choose
+    // C30：正在编辑的卷（冲洗完成后自动进编辑页，或从成片墙点「编辑」重进）。
+    @State private var editingRoll: RollRecord? = nil
     @State private var errorMessage: String? = nil
     @State private var diagnostic = ""
     // 成片墙：所有已冲洗卷里真实存在母片的帧，像系统相册一样铺成网格。
@@ -90,6 +92,7 @@ struct RelicDarkroomView: View {
         case choose        // 选卷
         case developing    // 冲洗中（逐帧）
         case gallery       // 逐张过片浏览
+        case edit          // C30：成片编辑页（相框/日期/漏光）
     }
 
     var body: some View {
@@ -112,10 +115,14 @@ struct RelicDarkroomView: View {
                                 if finished {
                                     // 按 id 取最新卷，不用 reloadRolls 的 shooting 筛选覆盖
                                     // selected（会把成片页的卷变成 nil）。
-                                    self.selected = await store.roll(withId: selected.rollId) ?? selected
+                                    let fresh = await store.roll(withId: selected.rollId) ?? selected
+                                    self.selected = fresh
                                     // 冲洗后从第 0 张开始过片；成片墙点进来的定位只在 openPrint 里设。
                                     self.galleryInitialIndex = 0
-                                    withAnimation { self.phase = .gallery }
+                                    // C30：对齐安卓 DevelopmentActivity——冲洗只出母片，
+                                    // 完成后直接进编辑页选相框/日期/漏光，保存后回成片墙。
+                                    self.editingRoll = fresh
+                                    withAnimation { self.phase = .edit }
                                 } else {
                                     self.errorMessage = "冲洗失败：部分帧无法渲染。已完成的帧仍可在相册外查看。"
                                     withAnimation { self.phase = .gallery }
@@ -141,11 +148,33 @@ struct RelicDarkroomView: View {
                             }
                         },
                         // C18：拍摄同款 —— 装同款新卷、关闭整个暗房回相机。
-                        onShootSame: { filmID in onShootSame?(filmID) }
+                        onShootSame: { filmID in onShootSame?(filmID) },
+                        // C30：成片墙/大图页点「编辑」重进编辑页（对齐安卓 Gallery 的「编辑」按钮）。
+                        onEdit: { roll in
+                            Task { @MainActor in
+                                let fresh = await store.roll(withId: roll.rollId) ?? roll
+                                self.editingRoll = fresh
+                                withAnimation { self.phase = .edit }
+                            }
+                        }
                     )
+                case .edit:
+                    if let editingRoll {
+                        RelicEditView(roll: editingRoll,
+                                      onSave: {
+                                          Task { @MainActor in
+                                              await self.reloadRolls()
+                                              self.galleryInitialIndex = 0
+                                              withAnimation { self.phase = .gallery }
+                                          }
+                                      },
+                                      onClose: {
+                                          withAnimation { self.phase = .gallery }
+                                      })
+                    }
                 }
             }
-            .navigationTitle(phase == .choose ? "暗房 DARKROOM" : (phase == .developing ? "显影中" : "成片"))
+            .navigationTitle(phase == .choose ? "暗房 DARKROOM" : (phase == .developing ? "显影中" : (phase == .edit ? "编辑" : "成片")))
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
@@ -162,15 +191,18 @@ struct RelicDarkroomView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    // 成片页「完成」回暗房主页；只有暗房主页的「关闭」才退出整个暗房。
-                    Button(phase == .gallery ? "完成" : "关闭") {
-                        if phase == .gallery {
-                            withAnimation { phase = .choose }
-                        } else {
-                            dismiss()
+                    // 编辑页有自己的返回按钮，这里不重复显示。
+                    if phase != .edit {
+                        // 成片页「完成」回暗房主页；只有暗房主页的「关闭」才退出整个暗房。
+                        Button(phase == .gallery ? "完成" : "关闭") {
+                            if phase == .gallery {
+                                withAnimation { phase = .choose }
+                            } else {
+                                dismiss()
+                            }
                         }
+                        .foregroundColor(.yellow)
                     }
-                    .foregroundColor(.yellow)
                 }
             }
             .sheet(isPresented: $showingPhotoImport, onDismiss: {
@@ -244,17 +276,9 @@ struct RelicDarkroomView: View {
                             .cornerRadius(10)
                         }
 
-                        // ② 成片相框：三档 + 日期戳（对齐安卓 EditActivity 的编辑页）。
-                        // 母片不动，切换后重新生成带框版本，已有成片也立即生效。
-                        // C17：切换后不再停在设置卡转圈，重建完直接进成片大图页看效果。
-                        RelicFrameSettingsCard {
-                            Task { @MainActor in
-                                await reloadRolls()
-                                guard !printedPhotos.isEmpty else { return }
-                                galleryInitialIndex = 0
-                                withAnimation { phase = .gallery }
-                            }
-                        }
+                        // ② C30：相框/日期/漏光改为「按卷编辑」——冲洗完成自动进编辑页，
+                        // 已成片在成片墙点 ⓘ →「编辑这张」重进。不再用全局设置卡
+                        // （全局一改影响所有卷，与安卓 EditActivity 按卷编辑不一致）。
 
                         // ③ C19：失败帧卡片 —— 单帧重试 / 删除，对齐安卓 EditActivity。
                         if !frameFailures.isEmpty {
@@ -918,6 +942,8 @@ private struct RelicDevelopedGalleryView: View {
     let onClose: () -> Void
     let onDeleted: () -> Void
     let onShootSame: (String) -> Void
+    // C30：重进编辑页（对齐安卓 Gallery 的「编辑」按钮）。
+    let onEdit: (RollRecord) -> Void
 
     @State private var current = 0
     @State private var savedKeys: Set<String> = []
@@ -1075,6 +1101,13 @@ private struct RelicDevelopedGalleryView: View {
                             rolls.first { $0.rollId == p.rollId }?.filmStockId
                         }) {
                             onShootSame(filmID)
+                        }
+                    },
+                    onEdit: {
+                        // C30：重进编辑页——先关信息面板，再带上当前照片所属卷。
+                        showingInfo = false
+                        if let p = photo, let roll = rolls.first(where: { $0.rollId == p.rollId }) {
+                            onEdit(roll)
                         }
                     },
                     onDone: { showingInfo = false }

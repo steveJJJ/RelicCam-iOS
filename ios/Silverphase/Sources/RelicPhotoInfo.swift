@@ -132,6 +132,8 @@ struct RelicPhotoInfoSheet: View {
     let info: RelicPhotoInfo
     let onShare: () -> Void
     let onShootSame: () -> Void
+    /// C30：重进编辑页改相框/日期/漏光。
+    let onEdit: () -> Void
     let onDone: () -> Void
 
     var body: some View {
@@ -155,6 +157,12 @@ struct RelicPhotoInfoSheet: View {
                 }
                 Section {
                     Button {
+                        onEdit()
+                    } label: {
+                        Label("编辑这张（相框/日期/漏光）", systemImage: "slider.horizontal.3")
+                    }
+                    .foregroundColor(.yellow)
+                    Button {
                         onShare()
                     } label: {
                         Label("分享成片", systemImage: "square.and.arrow.up")
@@ -168,7 +176,7 @@ struct RelicPhotoInfoSheet: View {
                     }
                     .foregroundColor(.yellow)
                 } footer: {
-                    Text("分享的是带相框的原始成片；拍摄同款会装上新的一卷并回到相机。")
+                    Text("编辑只改本卷相框/日期/漏光，不动原始底片；保存到本卷全部成片。")
                         .font(.system(size: 11))
                 }
             }

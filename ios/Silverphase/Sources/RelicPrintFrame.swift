@@ -123,8 +123,11 @@ private struct RelicRenderJob: Sendable {
     let masterPath: String
     let outPath: String
     let meta: RelicPrintMeta
-    let style: RelicFrameStyle
-    let dateOn: Bool
+    /// C30：帧级编辑配方（相框/日期/漏光）。替代原来读全局 RelicFrameSettings。
+    let edit: RelicFrameEdit
+
+    var style: RelicFrameStyle { RelicFrameStyle(rawValue: edit.style) ?? .white }
+    var dateOn: Bool { edit.dateOn }
 }
 
 /// 一次 rebuild 的产物：待渲染任务 + 母片已被污染（不能生成带框版）的帧。
@@ -142,8 +145,6 @@ enum RelicPrintRenderer {
     @discardableResult
     static func rebuild(rolls: [RollRecord]) async -> [RelicFrameFailure] {
         let plan = jobs(for: rolls)
-        let style = RelicFrameSettings.style
-        let dateOn = RelicFrameSettings.dateOn
 
         // 已存在的带框版做元数据级验真（不解码整图，几十张也在毫秒级）。
         // 坏文件直接删掉，让它进入本轮重渲。
@@ -155,11 +156,9 @@ enum RelicPrintRenderer {
                let reason = verifyFramed(at: url, decoding: false) {
                 try? FileManager.default.removeItem(at: url)
                 RelicDarkroomLog.write("FRAME INVALID \(job.name): \(reason)")
-                if RelicFrameSettings.style == style && RelicFrameSettings.dateOn == dateOn {
-                    failures.append(RelicFrameFailure(rollId: job.meta.rollId,
-                                                      frameIndex: job.meta.frameIndex,
-                                                      reason: "导出校验失败：\(reason)"))
-                }
+                failures.append(RelicFrameFailure(rollId: job.meta.rollId,
+                                                  frameIndex: job.meta.frameIndex,
+                                                  reason: "导出校验失败：\(reason)"))
             }
             if !FileManager.default.fileExists(atPath: job.outPath) { toRetry.append(job) }
         }
@@ -231,13 +230,12 @@ enum RelicPrintRenderer {
 
     private static func jobs(for rolls: [RollRecord]) -> RelicRenderPlan {
         let fm = FileManager.default
-        let style = RelicFrameSettings.style
-        let dateOn = RelicFrameSettings.dateOn
         var jobs: [RelicRenderJob] = []
         var dirty: [RelicFrameFailure] = []
         for roll in rolls where roll.status != RollContract.statusShooting &&
                                 roll.status != RollContract.statusDeveloping {
             let display = StockCatalog.shared.stock(roll.filmStockId)?.name ?? roll.filmStockId
+            let edits = RelicEditsStore.load(rollId: roll.rollId)  // C30：按卷配方
             for frame in roll.frames {
                 let name = "relic-\(roll.rollId)-\(frame.index).jpg"
                 guard let master = RelicPaths.masterPrintURL(name: name) else { continue }
@@ -251,18 +249,11 @@ enum RelicPrintRenderer {
                     continue
                 }
                 let out = RelicPaths.framedDirectory().appendingPathComponent(name)
-                if fm.fileExists(atPath: out.path) {
-                    // 已有带框版也要加入计划：rebuild 里会做元数据验真。
-                    guard let meta = meta(roll: roll, frame: frame, display: display) else { continue }
-                    jobs.append(RelicRenderJob(name: name, masterPath: master.path,
-                                               outPath: out.path, meta: meta,
-                                               style: style, dateOn: dateOn))
-                    continue
-                }
+                let edit = edits[frame.index] ?? .default
                 guard let meta = meta(roll: roll, frame: frame, display: display) else { continue }
+                // 已有带框版也要加入计划：rebuild 里会做元数据验真。
                 jobs.append(RelicRenderJob(name: name, masterPath: master.path,
-                                           outPath: out.path, meta: meta,
-                                           style: style, dateOn: dateOn))
+                                           outPath: out.path, meta: meta, edit: edit))
             }
         }
         return RelicRenderPlan(jobs: jobs, dirty: dirty)
@@ -274,11 +265,25 @@ enum RelicPrintRenderer {
         guard let master = RelicPaths.masterPrintURL(name: name) else { return nil }
         let display = StockCatalog.shared.stock(roll.filmStockId)?.name ?? roll.filmStockId
         guard let meta = meta(roll: roll, frame: frame, display: display) else { return nil }
+        let edit = RelicEditsStore.edit(rollId: roll.rollId, frameIndex: frameIndex)
         return RelicRenderJob(name: name, masterPath: master.path,
                               outPath: RelicPaths.framedDirectory()
                                   .appendingPathComponent(name).path,
-                              meta: meta, style: RelicFrameSettings.style,
-                              dateOn: RelicFrameSettings.dateOn)
+                              meta: meta, edit: edit)
+    }
+
+    /// C30：重建指定卷的全部带框版（编辑页保存后调用）。
+    /// 先删掉本卷旧带框版，再按新配方重建——避免验真通过而残留旧档位的图。
+    @discardableResult
+    static func rebuildRoll(_ roll: RollRecord) async -> [RelicFrameFailure] {
+        let name = "relic-\(roll.rollId)-"  // 前缀匹配本卷所有帧文件
+        if let fm = try? FileManager.default.contentsOfDirectory(
+            at: RelicPaths.framedDirectory(), includingPropertiesForKeys: nil) {
+            for url in fm where url.lastPathComponent.hasPrefix(name) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        return await rebuild(rolls: [roll])
     }
 
     private static func meta(roll: RollRecord, frame: FrameRecord,
@@ -307,21 +312,18 @@ enum RelicPrintRenderer {
         return nil
     }
 
-    // MARK: 渲染（后台线程）
+    // MARK: 合成（预览与成片共用，保证所见即所得）
 
-    /// 返回 nil=成功；非 nil=失败原因（会进失败列表、UI 可重试/删除）。
-    private static func render(job: RelicRenderJob) -> String? {
-        // 连续切档时旧任务可能还在跑：开头就放弃，省掉无用的解码/绘制。
-        guard RelicFrameSettings.style == job.style,
-              RelicFrameSettings.dateOn == job.dateOn else { return nil }
-        guard let src = UIImage(contentsOfFile: job.masterPath) else { return "母片无法解码" }
-        if let impurity = auditMother(path: job.masterPath) { return impurity }
-
-        // 老卷可能是 6MP 母片；先降到 2400 长边再画，避免外扩画布后内存翻倍。
+    /// 把母片按配方合成为带框图。maxSide 限制输入长边（成片 2400、预览更小）。
+    /// 返回 (image, size)。纯内存、主线程可调用（预览）也可后台调用（成片）。
+    static func composeImage(image src: UIImage, style: RelicFrameStyle,
+                             edit: RelicFrameEdit, meta: RelicPrintMeta,
+                             maxSide: CGFloat) -> (image: UIImage, size: CGSize) {
+        // 老卷可能是 6MP 母片；先降到限制长边再画，避免外扩画布后内存翻倍。
         var image = src
-        let maxSide = max(src.size.width, src.size.height)
-        if maxSide > 2400 {
-            let scale = 2400 / maxSide
+        let srcMax = max(src.size.width, src.size.height)
+        if srcMax > maxSide {
+            let scale = maxSide / srcMax
             let sz = CGSize(width: src.size.width * scale, height: src.size.height * scale)
             let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.opaque = true
             image = UIGraphicsImageRenderer(size: sz, format: f).image { _ in
@@ -331,7 +333,7 @@ enum RelicPrintRenderer {
 
         let w = image.size.width, h = image.size.height
         let margin: CGFloat
-        switch job.style {
+        switch style {
         case .none:  margin = 0
         case .white: margin = max(1, (min(w, h) * 0.06).rounded())
         case .film:  margin = max(6, (w * 0.055).rounded())
@@ -340,16 +342,14 @@ enum RelicPrintRenderer {
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
 
         let rendered = UIGraphicsImageRenderer(size: outSize, format: format).image { _ in
-            switch job.style {
+            switch style {
             case .none:
                 UIColor.black.setFill()
                 UIRectFill(CGRect(origin: .zero, size: outSize))
             case .white:
-                // #F7F5F0 暖白相纸，绝对等宽，不描边、不投影、日期不写到白边。
                 UIColor(red: 0.969, green: 0.961, blue: 0.941, alpha: 1).setFill()
                 UIRectFill(CGRect(origin: .zero, size: outSize))
             case .film:
-                // 深片基 #12100E + 上下米白齿孔条（安卓 drawFilmEdgePreview 口径）。
                 UIColor(red: 0.071, green: 0.063, blue: 0.055, alpha: 1).setFill()
                 UIRectFill(CGRect(origin: .zero, size: outSize))
                 let holeW = max(4, (w * 0.032).rounded())
@@ -367,16 +367,55 @@ enum RelicPrintRenderer {
 
             let picture = CGRect(x: margin, y: margin, width: w, height: h)
             image.draw(in: picture)
-            if job.dateOn { drawDate(meta: job.meta, in: picture) }
+            if edit.leakOn, edit.leakSeed != 0 {
+                drawLeak(seed: edit.leakSeed, in: picture)
+            }
+            if edit.dateOn { drawDate(meta: meta, in: picture) }
         }
+        return (rendered, outSize)
+    }
+
+    /// 编辑页即时预览：从母片合成一张小图（长边 ≤ 1200），不写盘、不碰正式成片。
+    static func previewImage(roll: RollRecord, frameIndex: Int,
+                             edit: RelicFrameEdit) -> UIImage? {
+        guard let frame = roll.frames.first(where: { $0.index == frameIndex }) else { return nil }
+        let name = "relic-\(roll.rollId)-\(frame.index).jpg"
+        guard let master = RelicPaths.masterPrintURL(name: name),
+              let src = UIImage(contentsOfFile: master.path) else { return nil }
+        let display = StockCatalog.shared.stock(roll.filmStockId)?.name ?? roll.filmStockId
+        guard let meta = meta(roll: roll, frame: frame, display: display) else { return nil }
+        let style = RelicFrameStyle(rawValue: edit.style) ?? .white
+        return composeImage(image: src, style: style, edit: edit,
+                            meta: meta, maxSide: 1200).image
+    }
+
+    // MARK: 渲染（后台线程）
+
+    /// C30：回读当前帧配方，用于渲染前/写盘前的「旧任务过期」守卫。
+    private static func currentEdit(for job: RelicRenderJob) -> RelicFrameEdit {
+        RelicEditsStore.edit(rollId: job.meta.rollId, frameIndex: job.meta.frameIndex)
+    }
+
+    /// 返回 nil=成功；非 nil=失败原因（会进失败列表、UI 可重试/删除）。
+    private static func render(job: RelicRenderJob) -> String? {
+        // 连续改配方时旧任务可能还在跑：开头回读当前配方比对，过期就放弃。
+        guard currentEdit(for: job) == job.edit else { return nil }
+        guard let src = UIImage(contentsOfFile: job.masterPath) else { return "母片无法解码" }
+        if let impurity = auditMother(path: job.masterPath) { return impurity }
+
+        // 共用合成：预览与成片走同一函数，保证编辑页所见即最终所得（安卓同源契约）。
+        let composed = composeImage(image: src, style: job.style, edit: job.edit,
+                                    meta: job.meta, maxSide: 2400)
+        let rendered = composed.image
+        let outSize = composed.size
 
         guard let jpeg = rendered.jpegData(compressionQuality: 0.95) else { return "JPEG 编码失败" }
-        // 写盘前再查一次：防止慢一步的旧档位任务覆盖新档位的结果。
-        guard RelicFrameSettings.style == job.style,
-              RelicFrameSettings.dateOn == job.dateOn else { return nil }
+        // 写盘前再查一次：防止慢一步的旧配方任务覆盖新配方的结果。
+        guard currentEdit(for: job) == job.edit else { return nil }
         let url = URL(fileURLWithPath: job.outPath)
         guard writeWithExif(jpeg: jpeg, to: url, meta: job.meta,
-                            size: outSize, style: job.style, dateOn: job.dateOn) else {
+                            size: outSize, style: job.style, dateOn: job.dateOn,
+                            edit: job.edit) else {
             return "带框成片写盘失败"
         }
         // C19 导出验真：落盘后立即回读，解码失败 / 空文件 / 尺寸异常一律视为失败，
@@ -405,6 +444,58 @@ enum RelicPrintRenderer {
             return "无法解码"
         }
         return nil
+    }
+
+    /// C30：2D 漏光合成（对齐安卓 LeakRenderer 的视觉口径，但用确定性 seed）。
+    /// seed → 伪随机数决定：漏光从哪条边进入、色相（琥珀/暖红/青）、宽度与强度。
+    /// 必须确定性——同一 seed 在编辑页预览与最终成片必须完全一致。
+    private static func drawLeak(seed: Int64, in rect: CGRect) {
+        var rng = LeakRNG(seed: seed)
+        let edges = [0, 1, 2, 3]  // 左 / 右 / 上 / 下
+        let edge = edges[Int(rng.next() % 4)]
+        let hues: [CGFloat] = [0.08, 0.02, 0.55]  // 琥珀 / 暖红 / 青
+        let hue = hues[Int(rng.next() % UInt64(hues.count))]
+        let warm = hue < 0.3
+        let strength: CGFloat = 0.28 + CGFloat(rng.next() % 100) / 100 * 0.34  // 0.28~0.62
+        let band: CGFloat = 0.18 + CGFloat(rng.next() % 100) / 100 * 0.22      // 短边占比
+
+        let shortSide = min(rect.width, rect.height)
+        let thickness = shortSide * band
+        let base = UIColor(hue: hue, saturation: warm ? 0.9 : 0.55,
+                           brightness: 1.0, alpha: strength)
+        let color = base.cgColor
+        let clear = base.withAlphaComponent(0).cgColor
+
+        let ctx = UIGraphicsGetCurrentContext()
+        ctx?.saveGState()
+        // 渐变从漏光边往画面内衰减，模拟光线从片盒缝隙斜射进来。
+        let start: CGPoint, end: CGPoint
+        switch edge {
+        case 0: start = CGPoint(x: rect.minX, y: rect.midY); end = CGPoint(x: rect.minX + thickness, y: rect.midY)
+        case 1: start = CGPoint(x: rect.maxX, y: rect.midY); end = CGPoint(x: rect.maxX - thickness, y: rect.midY)
+        case 2: start = CGPoint(x: rect.midX, y: rect.minY); end = CGPoint(x: rect.midX, y: rect.minY + thickness)
+        default: start = CGPoint(x: rect.midX, y: rect.maxY); end = CGPoint(x: rect.midX, y: rect.maxY - thickness)
+        }
+        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                     colors: [color, clear] as CFArray,
+                                     locations: [0, 1]) {
+            ctx?.drawLinearGradient(gradient, start: start, end: end,
+                                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        }
+        ctx?.restoreGState()
+    }
+
+    /// 轻量确定性伪随机（splitmix64），避免引入 Foundation 之外依赖。
+    private struct LeakRNG {
+        private var state: UInt64
+        init(seed: Int64) { state = UInt64(bitPattern: seed) &+ 0x9E3779B97F4A7C15 }
+        mutating func next() -> UInt64 {
+            state = state &+ 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return z ^ (z >> 31)
+        }
     }
 
     /// CONTAX T3 风格日期戳：画面内右下角、橙黄点阵感、按该帧真实拍摄时刻。
@@ -443,7 +534,7 @@ enum RelicPrintRenderer {
 
     private static func writeWithExif(jpeg: Data, to url: URL, meta: RelicPrintMeta,
                                       size: CGSize, style: RelicFrameStyle,
-                                      dateOn: Bool) -> Bool {
+                                      dateOn: Bool, edit: RelicFrameEdit) -> Bool {
         guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return false }
         let buffer = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
@@ -470,6 +561,9 @@ enum RelicPrintRenderer {
             "engine": "Relic Cam + SpektraLab Engine",
             // C28：原片真实格式，导出到电脑后查 EXIF UserComment.source_format 即可确认真伪。
             "source_format": meta.sourceFormat,
+            // C30：按卷编辑配方——漏光开关与 seed（每次保存换新，成片可追溯）。
+            "leak_on": edit.leakOn,
+            "leak_seed": edit.leakSeed,
         ]
         let commentJSON = (try? JSONSerialization.data(withJSONObject: comment, options: []))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
