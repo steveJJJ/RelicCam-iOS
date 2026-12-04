@@ -332,13 +332,17 @@ enum RelicPrintRenderer {
         }
 
         let w = image.size.width, h = image.size.height
-        let margin: CGFloat
+        // 白边/无框四边等宽；片边按真实 135 负片：左右窄片基、上下齿孔 + 橙色印刷带。
+        // 不再沿用安卓「预览示意版」的等宽深底 + 米白小方块。
+        let mx: CGFloat, my: CGFloat
         switch style {
-        case .none:  margin = 0
-        case .white: margin = max(1, (min(w, h) * 0.06).rounded())
-        case .film:  margin = max(6, (w * 0.055).rounded())
+        case .none:  mx = 0; my = 0
+        case .white: mx = max(1, (min(w, h) * 0.06).rounded()); my = mx
+        case .film:
+            mx = max(3, (w * 0.025).rounded())     // 左右窄片基
+            my = max(10, (w * 0.115).rounded())    // 上下齿孔 + 印刷带
         }
-        let outSize = CGSize(width: w + margin * 2, height: h + margin * 2)
+        let outSize = CGSize(width: w + mx * 2, height: h + my * 2)
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
 
         let rendered = UIGraphicsImageRenderer(size: outSize, format: format).image { _ in
@@ -350,23 +354,20 @@ enum RelicPrintRenderer {
                 UIColor(red: 0.969, green: 0.961, blue: 0.941, alpha: 1).setFill()
                 UIRectFill(CGRect(origin: .zero, size: outSize))
             case .film:
-                UIColor(red: 0.071, green: 0.063, blue: 0.055, alpha: 1).setFill()
-                UIRectFill(CGRect(origin: .zero, size: outSize))
-                let holeW = max(4, (w * 0.032).rounded())
-                let holeH = max(2, (margin * 0.5).rounded())
-                UIColor(red: 0.894, green: 0.875, blue: 0.831, alpha: 1).setFill()
-                var x = margin
-                while x < outSize.width - holeW {
-                    UIRectFill(CGRect(x: x, y: (margin - holeH) / 2,
-                                      width: holeW, height: holeH))
-                    UIRectFill(CGRect(x: x, y: outSize.height - (margin + holeH) / 2,
-                                      width: holeW, height: holeH))
-                    x += holeW * 2.4
-                }
+                drawFilmEdge(brand: meta.filmDisplayName, frame: meta.frameIndex + 1,
+                             in: outSize, marginX: mx, marginY: my)
             }
 
-            let picture = CGRect(x: margin, y: margin, width: w, height: h)
+            let picture = CGRect(x: mx, y: my, width: w, height: h)
             image.draw(in: picture)
+            if style == .film {
+                // 画面与片基交界处的橙色暗边（halation 印刷），预览与成片同源。
+                UIColor(red: 0.757, green: 0.490, blue: 0.259, alpha: 0.42).setStroke()
+                let edge = UIBezierPath(rect: picture)
+                edge.lineWidth = max(1, w * 0.002)
+                edge.stroke()
+            }
+            // C31：漏光只允许落在画面区，绝不涂到白边 / 片基上。
             if edit.leakOn, edit.leakSeed != 0 {
                 drawLeak(seed: edit.leakSeed, in: picture)
             }
@@ -446,6 +447,66 @@ enum RelicPrintRenderer {
         return nil
     }
 
+    /// C31：135 负片真片边（对齐安卓引擎 overscan 成片，不再用早期「预览示意版」）。
+    /// 实测口径来自安卓 FrameBorderLock：白齿孔 L≥215、橙字 (193,125,66)、暗片基 R≤90；
+    /// 齿孔几何按 135 标准 2.8×1.98mm、pitch 3.81mm（相对 36mm 画幅宽）。
+    /// 纯 2D 绘制，母片不动，预览与成片共用同一函数。
+    private static func drawFilmEdge(brand: String, frame: Int,
+                                     in outSize: CGSize, marginX: CGFloat, marginY: CGFloat) {
+        // 暗片基：略带暖棕，避免死黑；左右窄边 + 上下片边一次铺满，画面随后覆盖。
+        UIColor(red: 0.071, green: 0.063, blue: 0.055, alpha: 1).setFill()
+        UIRectFill(CGRect(origin: .zero, size: outSize))
+
+        let pictureW = outSize.width - marginX * 2
+        let holeW = max(4, (pictureW * 0.075).rounded())
+        let holeH = max(3, (pictureW * 0.045).rounded())
+        let pitch = max(holeW + 2, (pictureW * 0.105).rounded())
+        let radius = min(holeW, holeH) * 0.2
+        let bandH = min(marginY * 0.5, pictureW * 0.055)  // 齿孔带高度
+        let holeColor = UIColor(red: 0.94, green: 0.93, blue: 0.90, alpha: 1)
+        let orange = UIColor(red: 0.757, green: 0.490, blue: 0.259, alpha: 0.95)
+
+        // 上齿孔带贴外缘，下齿孔带贴外缘；印刷带都紧贴画面。
+        let pictureBottom = outSize.height - marginY
+        let lowerBandY = pictureBottom + (marginY - bandH)
+        for bandY in [(bandH - holeH) / 2, lowerBandY] {
+            holeColor.setFill()
+            var x = marginX + (pitch - holeW) / 2
+            while x < outSize.width - marginX - holeW {
+                let r = CGRect(x: x, y: bandY, width: holeW, height: holeH)
+                UIBezierPath(roundedRect: r, cornerRadius: radius).fill()
+                x += pitch
+            }
+        }
+
+        // 橙色印刷：品牌 + 帧号 + 刻度，上下两条带对称（对齐引擎「KODAK 字 / 刻度 / 帧号」）。
+        let fontSize = max(8, (marginY * 0.30).rounded())
+        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: orange,
+            .kern: fontSize * 0.08,
+        ]
+        let code = String(format: "%02dA", frame)
+        let inset = marginX + fontSize * 0.4
+        let printH = marginY - bandH
+        for bandTop in [bandH, pictureBottom] {
+            let textY = bandTop + (printH - fontSize) / 2
+            (brand as NSString).draw(at: CGPoint(x: inset, y: textY), withAttributes: attrs)
+            let codeW = (code as NSString).size(withAttributes: attrs).width
+            (code as NSString).draw(
+                at: CGPoint(x: outSize.width - marginX - codeW - fontSize * 0.4, y: textY),
+                withAttributes: attrs)
+            orange.setFill()
+            var tickX = inset
+            while tickX < outSize.width - marginX {
+                UIRectFill(CGRect(x: tickX, y: bandTop + printH - fontSize * 0.22,
+                                  width: max(1, fontSize * 0.06), height: fontSize * 0.22))
+                tickX += pitch
+            }
+        }
+    }
+
     /// C30：2D 漏光合成（对齐安卓 LeakRenderer 的视觉口径，但用确定性 seed）。
     /// seed → 伪随机数决定：漏光从哪条边进入、色相（琥珀/暖红/青）、宽度与强度。
     /// 必须确定性——同一 seed 在编辑页预览与最终成片必须完全一致。
@@ -468,6 +529,9 @@ enum RelicPrintRenderer {
 
         let ctx = UIGraphicsGetCurrentContext()
         ctx?.saveGState()
+        // C31 根因修复：渐变起点前会继续铺色（drawsBeforeStartLocation），
+        // 不裁剪就会把白边 / 片基一起染上。只让漏光落在画面矩形内。
+        UIBezierPath(rect: rect).addClip()
         // 渐变从漏光边往画面内衰减，模拟光线从片盒缝隙斜射进来。
         let start: CGPoint, end: CGPoint
         switch edge {
