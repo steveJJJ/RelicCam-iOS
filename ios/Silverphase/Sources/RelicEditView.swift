@@ -26,6 +26,8 @@ struct RelicEditView: View {
     @State private var leakOn: Bool = false
     @State private var leakSeed: Int64 = 0
     @State private var preview: UIImage? = nil
+    /// C32：异步预览的去抖令牌，只有最后一次请求能覆盖预览。
+    @State private var previewToken: UInt64 = 0
     @State private var dirty = false
     @State private var saving = false
     @State private var showDiscard = false
@@ -198,11 +200,24 @@ struct RelicEditView: View {
         refreshPreview()
     }
 
+    /// C32：先给一张 2D 快预览占位，再后台跑引擎真片框覆盖。
+    /// 片边档引擎渲染是同步 Metal 管线，不能在主线程跑；去抖避免快速切帧时
+    /// 旧任务晚到覆盖新帧的预览。
     private func refreshPreview() {
         let edit = RelicFrameEdit(style: style, dateOn: dateOn,
                                   leakOn: leakOn, leakSeed: leakSeed)
-        preview = RelicPrintRenderer.previewImage(roll: roll,
-                                                  frameIndex: currentIndex, edit: edit)
+        let frameIndex = currentIndex
+        let quick = RelicPrintRenderer.previewImage(roll: roll,
+                                                    frameIndex: frameIndex, edit: edit)
+        preview = quick
+        let token = previewToken
+        previewToken &+= 1
+        Task { @MainActor in
+            guard let image = await RelicPrintRenderer.previewImageAsync(
+                roll: roll, frameIndex: frameIndex, edit: edit), token == self.previewToken
+            else { return }
+            self.preview = image
+        }
     }
 
     private func attemptClose() {
