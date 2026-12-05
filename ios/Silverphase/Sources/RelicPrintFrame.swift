@@ -174,7 +174,8 @@ enum RelicPrintRenderer {
             let fresh = await Task.detached(priority: .utility) { () -> [RelicFrameFailure] in
                 var out: [RelicFrameFailure] = []
                 for job in jobs {
-                    if let reason = autoreleasepool(invoking: { render(job: job) }) {
+                    // C32：片边档引擎渲染是 actor async，autoreleasepool 不能包 async 调用。
+                    if let reason = await render(job: job) {
                         out.append(RelicFrameFailure(rollId: job.meta.rollId,
                                                      frameIndex: job.meta.frameIndex,
                                                      reason: reason))
@@ -207,7 +208,7 @@ enum RelicPrintRenderer {
         }
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: job.outPath))
         let reason = await Task.detached(priority: .utility) {
-            autoreleasepool { render(job: job) }
+            await render(job: job)
         }.value
         if reason == nil {
             RelicFrameFailures.remove(rollId: roll.rollId, frameIndex: frameIndex)
@@ -440,15 +441,15 @@ enum RelicPrintRenderer {
                                  outPath: "", rawPath: raw.path, meta: meta,
                                  edit: edit, engineRecipe: engineRecipe(for: roll))
         return await Task.detached(priority: .userInitiated) {
-            previewJob(job)
+            await previewJob(job)
         }.value
     }
 
     /// 后台预览渲染：片边档优先引擎，失败/RAW 缺失回落 2D。
-    private static func previewJob(_ job: RelicRenderJob) -> UIImage? {
+    private static func previewJob(_ job: RelicRenderJob) async -> UIImage? {
         let style = job.style
         if style == .film, FileManager.default.fileExists(atPath: job.rawPath),
-           let framed = engineFramedImage(job: job) {
+           let framed = await engineFramedImage(job: job) {
             return framed
         }
         guard let src = UIImage(contentsOfFile: job.masterPath) else { return nil }
@@ -466,15 +467,15 @@ enum RelicPrintRenderer {
     ///
     /// 漏光 / 日期不交给引擎（引擎的 overscan_leaks 是片基漏光、语义不同）：
     /// 引擎出图后再 2D 叠加，裁剪到画面矩形内，保持 C31 的「漏光不涂片基」契约。
-    private static func engineFramedImage(job: RelicRenderJob) -> UIImage? {
-        engineFramedImage(rawURL: URL(fileURLWithPath: job.rawPath),
-                          recipe: wireValues(from: job.engineRecipe, meta: job.meta),
-                          meta: job.meta, edit: job.edit, megapixels: 6)
+    private static func engineFramedImage(job: RelicRenderJob) async -> UIImage? {
+        await engineFramedImage(rawURL: URL(fileURLWithPath: job.rawPath),
+                                recipe: wireValues(from: job.engineRecipe, meta: job.meta),
+                                meta: job.meta, edit: job.edit, megapixels: 6)
     }
 
     private static func engineFramedImage(rawURL: URL, recipe base: [String: WireValue],
                                           meta: RelicPrintMeta, edit: RelicFrameEdit,
-                                          megapixels: Double) -> UIImage? {
+                                          megapixels: Double) async -> UIImage? {
         var recipe = base
         recipe["overscan_active"] = .bool(true)
         recipe["overscan_mode"] = .string("strip")
@@ -490,7 +491,6 @@ enum RelicPrintRenderer {
         recipe["date_imprint_active"] = .bool(false)
 
         let engine = MobileEngine()
-        defer { engine.close() }
         var options = MobileExportRecipe()
         options.format = .jpeg
         options.sizeMode = "megapixels"
@@ -500,10 +500,12 @@ enum RelicPrintRenderer {
         options.location = false
         let files: [URL]
         do {
-            files = try engine.exportFiles(url: rawURL, recipe: recipe,
-                                           geometry: MobileGeometry(),
-                                           options: options, stem: "relic-framed")
+            files = try await engine.exportFiles(url: rawURL, recipe: recipe,
+                                                 geometry: MobileGeometry(),
+                                                 options: options, stem: "relic-framed")
+            await engine.close()
         } catch {
+            await engine.close()
             RelicDarkroomLog.write("FRAME ENGINE FAIL \(meta.rollId)-\(meta.frameIndex): \(error)")
             return nil
         }
@@ -579,7 +581,8 @@ enum RelicPrintRenderer {
     }
 
     /// 返回 nil=成功；非 nil=失败原因（会进失败列表、UI 可重试/删除）。
-    private static func render(job: RelicRenderJob) -> String? {
+    /// C32：MobileEngine 是 actor，引擎渲染路径需 async。
+    private static func render(job: RelicRenderJob) async -> String? {
         // 连续改配方时旧任务可能还在跑：开头回读当前配方比对，过期就放弃。
         guard currentEdit(for: job) == job.edit else { return nil }
 
@@ -590,7 +593,7 @@ enum RelicPrintRenderer {
         let outSize: CGSize
         if job.style == .film,
            FileManager.default.fileExists(atPath: job.rawPath),
-           let engineImage = engineFramedImage(job: job) {
+           let engineImage = await engineFramedImage(job: job) {
             rendered = engineImage
             outSize = engineImage.size
         } else {
