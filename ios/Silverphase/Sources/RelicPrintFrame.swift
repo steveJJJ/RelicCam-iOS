@@ -425,9 +425,22 @@ enum RelicPrintRenderer {
                             meta: meta, maxSide: 1200).image
     }
 
-    /// C32：编辑页异步预览。主线程构造 Sendable 的 job，后台渲染——
-    /// 片边档走引擎从 RAW 出真底片（所见即所得），其余档走 2D。
-    /// 引擎渲染是同步 Metal 管线，必须离开主线程，否则切档/切帧会卡死 UI。
+    /// C33：引擎底图缓存。片边真底片只依赖 RAW + 胶卷配方 + 帧号，与日期/漏光无关；
+    /// 缓存未叠加的「净底片」，切日期/漏光只重做一次廉价 2D 叠加，不再重跑引擎。
+    /// NSCache 线程安全且自动响应内存警告，13 mini 上不会无限堆积。
+    private static let previewBaseCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        // 13 mini 内存是硬约束：1200px 底图约 5MB/帧，只留最近几帧。
+        cache.countLimit = 6
+        return cache
+    }()
+
+    private static func baseCacheKey(job: RelicRenderJob) -> NSString {
+        "\(job.meta.rollId)-\(job.meta.frameIndex)-\(job.meta.filmStockId)-\(job.meta.printStockId)" as NSString
+    }
+
+    /// C33：编辑页异步预览。主线程构造 Sendable 的 job，后台渲染——
+    /// 片边档走引擎交互预览（live 重印 + 草稿解码 + 免写盘），其余档走 2D。
     @MainActor
     static func previewImageAsync(roll: RollRecord, frameIndex: Int,
                                   edit: RelicFrameEdit) async -> UIImage? {
@@ -436,21 +449,39 @@ enum RelicPrintRenderer {
         guard let master = RelicPaths.masterPrintURL(name: name) else { return nil }
         let display = StockCatalog.shared.stock(roll.filmStockId)?.name ?? roll.filmStockId
         guard let meta = meta(roll: roll, frame: frame, display: display) else { return nil }
+        let style = RelicFrameStyle(rawValue: edit.style) ?? .white
         let raw = RelicPaths.undevelopedDirectory().appendingPathComponent(frame.handle)
         let job = RelicRenderJob(name: name, masterPath: master.path,
                                  outPath: "", rawPath: raw.path, meta: meta,
                                  edit: edit, engineRecipe: engineRecipe(for: roll))
+
+        // 命中缓存：连后台任务都不用起，主线程直接叠加，切日期/漏光即时响应。
+        if style == .film, FileManager.default.fileExists(atPath: raw.path),
+           let base = previewBaseCache.object(forKey: baseCacheKey(job: job)) {
+            return overlayDateLeak(on: base, edit: edit, meta: meta)
+        }
         return await Task.detached(priority: .userInitiated) {
             await previewJob(job)
         }.value
     }
 
-    /// 后台预览渲染：片边档优先引擎，失败/RAW 缺失回落 2D。
+    /// 后台预览渲染：片边档优先引擎快路径，失败/RAW 缺失回落 2D。
     private static func previewJob(_ job: RelicRenderJob) async -> UIImage? {
         let style = job.style
-        if style == .film, FileManager.default.fileExists(atPath: job.rawPath),
-           let framed = await engineFramedImage(job: job) {
-            return framed
+        if style == .film, FileManager.default.fileExists(atPath: job.rawPath) {
+            let key = baseCacheKey(job: job)
+            let base: UIImage
+            if let cached = previewBaseCache.object(forKey: key) {
+                base = cached
+            } else if let fresh = await engineFramedPreview(job: job) {
+                previewBaseCache.setObject(fresh, forKey: key)
+                base = fresh
+            } else {
+                guard let src = UIImage(contentsOfFile: job.masterPath) else { return nil }
+                return composeImage(image: src, style: style, edit: job.edit,
+                                    meta: job.meta, maxSide: 1200).image
+            }
+            return overlayDateLeak(on: base, edit: job.edit, meta: job.meta)
         }
         guard let src = UIImage(contentsOfFile: job.masterPath) else { return nil }
         return composeImage(image: src, style: style, edit: job.edit,
@@ -467,15 +498,9 @@ enum RelicPrintRenderer {
     ///
     /// 漏光 / 日期不交给引擎（引擎的 overscan_leaks 是片基漏光、语义不同）：
     /// 引擎出图后再 2D 叠加，裁剪到画面矩形内，保持 C31 的「漏光不涂片基」契约。
-    private static func engineFramedImage(job: RelicRenderJob) async -> UIImage? {
-        await engineFramedImage(rawURL: URL(fileURLWithPath: job.rawPath),
-                                recipe: wireValues(from: job.engineRecipe, meta: job.meta),
-                                meta: job.meta, edit: job.edit, megapixels: 6)
-    }
-
-    private static func engineFramedImage(rawURL: URL, recipe base: [String: WireValue],
-                                          meta: RelicPrintMeta, edit: RelicFrameEdit,
-                                          megapixels: Double) async -> UIImage? {
+    /// 引擎底片配方（成片与预览同源，只有渲染路径/分辨率不同）。
+    private static func overscanRecipe(base: [String: WireValue],
+                                       frameIndex: Int) -> [String: WireValue] {
         var recipe = base
         recipe["overscan_active"] = .bool(true)
         recipe["overscan_mode"] = .string("strip")
@@ -486,10 +511,54 @@ enum RelicPrintRenderer {
         recipe["overscan_fog"] = .double(1)
         recipe["overscan_leaks"] = .double(0)
         recipe["overscan_pair"] = .bool(false)
-        recipe["overscan_frame_number"] = .double(Double(meta.frameIndex + 1))
+        recipe["overscan_frame_number"] = .double(Double(frameIndex + 1))
         // 日期用 2D 叠加（与漏光同一条路径），避免引擎 date_imprint 依赖 EXIF 拍摄时间。
         recipe["date_imprint_active"] = .bool(false)
+        return recipe
+    }
 
+    /// C33：编辑页预览专用——引擎 `render()` + `_interactivePreview` 快路径：
+    /// live 重印、kernel 复用、草稿解码，直接拿 CGImage，不写盘、不做 JPEG 编解码。
+    /// 与 MobileDocument 的交互预览同一条已在用的路径。
+    private static func engineFramedPreview(job: RelicRenderJob) async -> UIImage? {
+        var recipe = overscanRecipe(base: wireValues(from: job.engineRecipe, meta: job.meta),
+                                    frameIndex: job.meta.frameIndex)
+        recipe["_interactivePreview"] = .bool(true)
+        recipe["_interactiveEdge"] = .double(1200)
+        let geometry = MobileGeometry()
+
+        let engine = MobileEngine()
+        let display: CGImage
+        do {
+            let result = try await engine.render(url: URL(fileURLWithPath: job.rawPath),
+                                                 recipe: recipe, megapixels: 1.5,
+                                                 geometry: geometry)
+            let working = MobileFilmGate.presents(recipe)
+                ? result.image
+                : (try? geometry.apply(to: result.image)) ?? result.image
+            display = try await engine.canvasImage(working)
+            await engine.close()
+        } catch {
+            await engine.close()
+            RelicDarkroomLog.write("FRAME PREVIEW FAIL \(job.meta.rollId)-\(job.meta.frameIndex): \(error)")
+            return nil
+        }
+        return UIImage(cgImage: display)
+    }
+
+    /// 成片路径：仍走 exportFiles（_exporting 色彩管线 + 内存预算校验），
+    /// 只负责出「净底片」；日期/漏光交给调用方 overlayDateLeak 叠加。
+    private static func engineFramedImage(job: RelicRenderJob) async -> UIImage? {
+        await engineFramedImage(rawURL: URL(fileURLWithPath: job.rawPath),
+                                recipe: overscanRecipe(
+                                    base: wireValues(from: job.engineRecipe, meta: job.meta),
+                                    frameIndex: job.meta.frameIndex),
+                                meta: job.meta, megapixels: 6)
+    }
+
+    private static func engineFramedImage(rawURL: URL, recipe: [String: WireValue],
+                                          meta: RelicPrintMeta,
+                                          megapixels: Double) async -> UIImage? {
         let engine = MobileEngine()
         var options = MobileExportRecipe()
         options.format = .jpeg
@@ -513,22 +582,25 @@ enum RelicPrintRenderer {
               let cg = CGImageSourceCreateWithURL(out as CFURL, nil)
                 .flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
         defer { try? FileManager.default.removeItem(at: out.deletingLastPathComponent()) }
+        return UIImage(cgImage: fitLongEdge(cg, maxSide: 2400))
+    }
 
-        let sized = fitLongEdge(cg, maxSide: megapixels >= 6 ? 2400 : 1200)
-        let image = UIImage(cgImage: sized)
+    /// 日期/漏光 2D 叠加：裁剪到画面区，不涂到片基（C31 契约）。
+    /// 两者都关时直接返回原图，省掉一次全尺寸渲染。
+    private static func overlayDateLeak(on image: UIImage, edit: RelicFrameEdit,
+                                        meta: RelicPrintMeta) -> UIImage {
+        guard edit.leakOn || edit.dateOn else { return image }
         let w = image.size.width, h = image.size.height
         // 引擎输出整条底片：左右窄片基 + 上下齿孔/印刷带。画面区按安卓 FrameBorderLock
         // 实测口径（上带 0.059~0.141、下带 0.866~0.946、左右各 1%）取中间安全矩形。
         let picture = CGRect(x: w * 0.012, y: h * 0.146,
                              width: w * 0.976, height: h * 0.708)
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
-        let composed = UIGraphicsImageRenderer(size: CGSize(width: w, height: h),
-                                               format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: CGSize(width: w, height: h)))
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
             if edit.leakOn, edit.leakSeed != 0 { drawLeak(seed: edit.leakSeed, in: picture) }
             if edit.dateOn { drawDate(meta: meta, in: picture) }
         }
-        return composed
     }
 
     /// 编辑页预览用（主线程）：直接从 StockCatalog 取胶卷/相纸配方。
@@ -593,9 +665,9 @@ enum RelicPrintRenderer {
         let outSize: CGSize
         if job.style == .film,
            FileManager.default.fileExists(atPath: job.rawPath),
-           let engineImage = await engineFramedImage(job: job) {
-            rendered = engineImage
-            outSize = engineImage.size
+           let engineBase = await engineFramedImage(job: job) {
+            rendered = overlayDateLeak(on: engineBase, edit: job.edit, meta: job.meta)
+            outSize = rendered.size
         } else {
             guard let src = UIImage(contentsOfFile: job.masterPath) else { return "母片无法解码" }
             if let impurity = auditMother(path: job.masterPath) { return impurity }

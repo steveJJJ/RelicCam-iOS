@@ -210,6 +210,12 @@ struct RelicEditView: View {
         let quick = RelicPrintRenderer.previewImage(roll: roll,
                                                     frameIndex: frameIndex, edit: edit)
         preview = quick
+        // 非片边档 2D 合成已是最终结果，不必再起后台任务重复一次。
+        // 片边档：缓存命中时 previewImageAsync 会在主线程直接叠加返回，也不会起后台任务。
+        guard (RelicFrameStyle(rawValue: edit.style) ?? .white) == .film else {
+            previewToken &+= 1
+            return
+        }
         let token = previewToken
         previewToken &+= 1
         Task { @MainActor in
