@@ -428,12 +428,21 @@ enum RelicPrintRenderer {
     /// C33：引擎底图缓存。片边真底片只依赖 RAW + 胶卷配方 + 帧号，与日期/漏光无关；
     /// 缓存未叠加的「净底片」，切日期/漏光只重做一次廉价 2D 叠加，不再重跑引擎。
     /// NSCache 线程安全且自动响应内存警告，13 mini 上不会无限堆积。
-    private static let previewBaseCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        // 13 mini 内存是硬约束：1200px 底图约 5MB/帧，只留最近几帧。
-        cache.countLimit = 6
-        return cache
-    }()
+    /// NSCache 本身线程安全，但 Swift 类型系统未标记 Sendable；显式包装以满足严格并发检查。
+    private final class PreviewBaseCache: @unchecked Sendable {
+        private let storage: NSCache<NSString, UIImage> = {
+            let cache = NSCache<NSString, UIImage>()
+            // 13 mini 内存是硬约束：1200px 底图约 5MB/帧，只留最近几帧。
+            cache.countLimit = 6
+            return cache
+        }()
+        func object(forKey key: NSString) -> UIImage? { storage.object(forKey: key) }
+        func setObject(_ object: UIImage, forKey key: NSString) {
+            storage.setObject(object, forKey: key)
+        }
+    }
+
+    private static let previewBaseCache = PreviewBaseCache()
 
     private static func baseCacheKey(job: RelicRenderJob) -> NSString {
         "\(job.meta.rollId)-\(job.meta.frameIndex)-\(job.meta.filmStockId)-\(job.meta.printStockId)" as NSString
@@ -533,9 +542,14 @@ enum RelicPrintRenderer {
             let result = try await engine.render(url: URL(fileURLWithPath: job.rawPath),
                                                  recipe: recipe, megapixels: 1.5,
                                                  geometry: geometry)
-            let working = MobileFilmGate.presents(recipe)
-                ? result.image
-                : (try? geometry.apply(to: result.image)) ?? result.image
+            let working: CGImage
+            if MobileFilmGate.presents(recipe) {
+                working = result.image
+            } else if let cropped = try? geometry.apply(to: result.image) {
+                working = cropped
+            } else {
+                working = result.image
+            }
             display = try await engine.canvasImage(working)
             await engine.close()
         } catch {
